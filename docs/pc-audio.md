@@ -118,6 +118,30 @@ pactl set-default-sink <sink-anterior>
 pactl set-default-source <source-anterior>
 ```
 
+## Correção (pós-Parte 8): o emissor não enviava
+
+Sintoma no s-mint: `tx` travava em ~100 quadros, `descartados`
+subia para centenas de milhares, `buf=99-100%`, e o VU da captura
+mexia — o PC ouvia a música, mas não enviava nada. Causa: a
+captura empurra 1 amostra por vez no ring buffer, mas o emissor
+retirava só 2 amostras por "quadro" enviado e empacotava 480 —
+o buffer enchia em ~50 ms e o laço passava a só descartar.
+Corrigido: o emissor agora retira quadros inteiros de 5 ms
+(480 amostras) e envia até 2 por iteração (~200 quadros/s).
+Segundo bug corrigido junto: o PC aprendia o endereço remoto de
+qualquer pacote, e o celular manda de duas portas (o microfone
+sai de uma porta efêmera, a recepção escuta na 4051) — agora só
+pacotes vindos da porta configurada (4051) mudam o destino.
+No teste simulado, espere `tx` crescendo (~2000 em 10 s) e
+`rx` crescendo no receptor, sem `descartados` explodindo.
+
+## Versão do app
+
+A tela principal do app mostra a versão instalada (ex.:
+"Versão 0.8.0"), lida do `versionName` — confira-a depois de
+cada atualização para ter certeza de que o APK novo foi instalado.
+
+
 ## Fora do escopo (próximas partes)
 
 - Full-duplex validado junto (Parte 9).

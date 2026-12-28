@@ -833,6 +833,36 @@ fn run_android_mic(
     Ok(())
 }
 
+/// Tamanho de um quadro estéreo de 5 ms em amostras f32.
+const PC_AUDIO_FRAME_SAMPLES: usize = crate::audio::udp::FRAME_SAMPLES * 2;
+
+/// Retira um quadro completo de 5 ms estéreo (480 amostras f32) do
+/// ring buffer de amostras. Retorna `false` se não houver um quadro
+/// inteiro — e, nesse caso, não consome nada, para não desalinhar
+/// os canais L/R.
+///
+/// Por que existe: `pop_frame` retira só `out_channels` (2)
+/// amostras por chamada. O emissor da Parte 8 o chamava uma vez
+/// por "quadro" enviado e empacotava 480 amostras — ou seja,
+/// consumia 2 amostras por pacote enquanto a captura produz
+/// 96 mil amostras/s (48 kHz mono duplicado para estéreo). O
+/// buffer enchia em ~50 ms e o laço passava a só descartar
+/// (tx travava em ~100 quadros; com `alsa:null`, em 0).
+fn pop_full_stereo_frame(
+    cons: &mut HeapCons<f32>,
+    out: &mut [f32; PC_AUDIO_FRAME_SAMPLES],
+) -> bool {
+    if cons.occupied_len() < PC_AUDIO_FRAME_SAMPLES {
+        return false;
+    }
+    for chunk in out.chunks_mut(2) {
+        if !audio::processing::pop_frame(cons, 2, chunk) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Empacota um quadro estéreo de 5 ms (480 amostras f32) em 960 bytes
 /// PCM s16le, aplicando o volume e limitando a [-1, 1].
 fn pack_stereo_frame(frame: &[f32], volume: f32) -> Vec<u8> {
@@ -878,12 +908,10 @@ fn run_pc_audio(
     duration_secs: Option<u64>,
 ) -> Result<(), String> {
     use audio::processing::{
-        bridge_capacity_samples, pop_frame, AudioParams, BridgeStats, DEFAULT_BUFFER_MS,
+        bridge_capacity_samples, AudioParams, BridgeStats, DEFAULT_BUFFER_MS,
         DEFAULT_SAMPLE_RATE,
     };
-    use audio::udp::{
-        SessionState, UdpStats, UdpTransport, FRAME_SAMPLES, PKT_AUDIO, SAMPLE_RATE,
-    };
+    use audio::udp::{SessionState, UdpStats, UdpTransport, PKT_AUDIO, SAMPLE_RATE};
 
     let remote: std::net::SocketAddr = format!("{}:{}", remote_ip, remote_port)
         .parse()
@@ -948,7 +976,12 @@ fn run_pc_audio(
     let mut hb_err_logged = false;
     let mut send_err_logged = false;
     let mut unexpected_audio_logged = false;
-    let mut frame_buf = [0.0f32; FRAME_SAMPLES * 2];
+    // Porta de escuta do celular (onde o UdpAudioReceiver está
+    // ligado): só pacotes vindos dela podem ensinar o endereço
+    // remoto. O microfone do celular sai de uma porta efêmera
+    // (ex.: 36668) e aprender a partir dela mandaria o áudio do
+    // PC para uma porta onde ninguém escuta.
+    let phone_listen_port = remote_port;
 
     loop {
         if let Some(secs) = duration_secs {
@@ -965,9 +998,13 @@ fn run_pc_audio(
         }
 
         // Recebe heartbeats do celular (timeout de 5 ms, não trava o envio).
+        // Aprende o endereço remoto SÓ de pacotes vindos da porta de
+        // escuta do celular (o receiver Android, ligado na porta
+        // configurada). Pacotes de áudio do microfone vêm de uma porta
+        // efêmera e não podem mudar o destino do áudio do PC.
         match transport.recv_packet() {
             Ok(Some((pkt, from))) => {
-                if transport.remote() != from {
+                if from.port() == phone_listen_port && transport.remote() != from {
                     transport.set_remote(from);
                     info!("Celular detectado em {}", from);
                 }
@@ -980,31 +1017,37 @@ fn run_pc_audio(
             Err(err) => warn!("Erro ao receber UDP: {}", err),
         }
 
-        // Envia os quadros prontos (até 8 quadros tratados por iteração,
-        // ~40 ms no máximo). Se o buffer encher demais, descarta o quadro
-        // mais antigo para manter a latência limitada. O limite por
-        // iteração é essencial: sem ele, um backlog grande (ex.: envio
-        // UDP bloqueado) faria o laço girar descartando sem fim.
-        let mut sent_now = 0;
-        let mut handled = 0;
-        let mut saw_empty = false;
-        while handled < 8 {
-            if cons.occupied_len() > cap * 7 / 10 {
-                if pop_frame(&mut cons, 2, &mut frame_buf) {
-                    frames_dropped += 1;
-                }
-                handled += 1;
-                continue;
+        // Drena o buffer em quadros inteiros de 5 ms (480 amostras).
+        // Se o atraso passar de ~40 ms (metade do buffer), descarta
+        // os quadros mais antigos, no máximo 4 por iteração, para
+        // manter a latência limitada sem girar descartando sem fim.
+        let mut dropped_now = 0;
+        while dropped_now < 4 && cons.occupied_len() > cap / 2 {
+            let mut tmp = [0.0f32; PC_AUDIO_FRAME_SAMPLES];
+            if pop_full_stereo_frame(&mut cons, &mut tmp) {
+                frames_dropped += 1;
+                dropped_now += 1;
+            } else {
+                break;
             }
-            if !pop_frame(&mut cons, 2, &mut frame_buf) {
+        }
+        // Envia no máximo 2 quadros por iteração: o laço roda a ~200 Hz
+        // (timeout de 5 ms do recv / pacotes do celular a cada 5 ms),
+        // então 2 quadros/iteração = até 400 quadros/s, com folga para
+        // acompanhar a produção da captura (200 quadros/s) e drenar
+        // um pequeno atraso sem esvaziar o buffer em rajada.
+        let mut sent_now = 0;
+        let mut saw_empty = false;
+        for _ in 0..2 {
+            let mut frame = [0.0f32; PC_AUDIO_FRAME_SAMPLES];
+            if !pop_full_stereo_frame(&mut cons, &mut frame) {
                 saw_empty = true;
                 break;
             }
-            handled += 1;
             // VU da captura (antes do volume).
             let mut peak = 0.0f32;
             let mut sum_sq = 0.0f32;
-            for &s in &frame_buf {
+            for &s in &frame {
                 let a = s.abs();
                 if a > peak {
                     peak = a;
@@ -1013,8 +1056,8 @@ fn run_pc_audio(
             }
             bridge_stats
                 .input_meter
-                .update(peak, (sum_sq / frame_buf.len() as f32).sqrt());
-            let pcm = pack_stereo_frame(&frame_buf, params.output_volume.get());
+                .update(peak, (sum_sq / frame.len() as f32).sqrt());
+            let pcm = pack_stereo_frame(&frame, params.output_volume.get());
             match transport.send_audio(true, &pcm) {
                 Ok(()) => {
                     send_err_logged = false;
@@ -1307,5 +1350,60 @@ mod tests {
         assert_eq!(samples[0], (0.25 * 32767.0) as i16);
         assert_eq!(samples[1], (-0.25 * 32767.0) as i16);
         assert!(samples[2..].iter().all(|&v| v == 0));
+    }
+
+    /// Bug da Parte 8: o emissor retirava só 2 amostras por quadro
+    /// (pop_frame) e empacotava 480 — o buffer enchia e o envio
+    /// travava. pop_full_stereo_frame deve retirar um quadro inteiro.
+    #[test]
+    fn pop_full_stereo_frame_drains_whole_5ms_packet() {
+        use audio::processing::push_frame_mapped;
+        use ringbuf::traits::Observer;
+        let cap = PC_AUDIO_FRAME_SAMPLES * 4;
+        let (mut prod, mut cons) = HeapRb::<f32>::new(cap).split();
+        // Simula a captura mono (1 ch) duplicada para estéreo:
+        // 240 amostras mono viram 480 amostras estéreo no buffer.
+        for i in 0..FRAME_SAMPLES {
+            let v = i as f32 / FRAME_SAMPLES as f32;
+            assert!(push_frame_mapped(&mut prod, 1, 2, &[v]));
+        }
+        assert_eq!(cons.occupied_len(), PC_AUDIO_FRAME_SAMPLES);
+        let mut out = [0.0f32; PC_AUDIO_FRAME_SAMPLES];
+        assert!(pop_full_stereo_frame(&mut cons, &mut out));
+        assert_eq!(cons.occupied_len(), 0);
+        // L == R em cada par, com a rampa mono original.
+        for i in 0..FRAME_SAMPLES {
+            let expect = i as f32 / FRAME_SAMPLES as f32;
+            assert_eq!(out[i * 2], expect);
+            assert_eq!(out[i * 2 + 1], expect);
+        }
+        // O pacote empacotado a partir daqui tem 960 bytes de áudio real.
+        let pcm = pack_stereo_frame(&out, 1.0);
+        assert_eq!(pcm.len(), FRAME_BYTES_STEREO);
+        let samples = bytes_to_i16(&pcm).expect("i16");
+        assert!(samples.iter().any(|&v| v != 0));
+    }
+
+    #[test]
+    fn pop_full_stereo_frame_needs_whole_packet() {
+        use audio::processing::push_frame_mapped;
+        use ringbuf::traits::Observer;
+        let (mut prod, mut cons) = HeapRb::<f32>::new(PC_AUDIO_FRAME_SAMPLES * 2).split();
+        // Só meio quadro (120 amostras mono -> 240 estéreo): não pode
+        // consumir nada, senão desalinharia L/R.
+        for _ in 0..(FRAME_SAMPLES / 2) {
+            assert!(push_frame_mapped(&mut prod, 1, 2, &[0.5]));
+        }
+        assert_eq!(cons.occupied_len(), FRAME_SAMPLES);
+        let mut out = [0.0f32; PC_AUDIO_FRAME_SAMPLES];
+        assert!(!pop_full_stereo_frame(&mut cons, &mut out));
+        assert_eq!(cons.occupied_len(), FRAME_SAMPLES);
+        // Completa o quadro e aí sim retira tudo.
+        for _ in 0..(FRAME_SAMPLES / 2) {
+            assert!(push_frame_mapped(&mut prod, 1, 2, &[0.5]));
+        }
+        assert!(pop_full_stereo_frame(&mut cons, &mut out));
+        assert_eq!(cons.occupied_len(), 0);
+        assert!(out.iter().all(|&v| v == 0.5));
     }
 }

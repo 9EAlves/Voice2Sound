@@ -34,6 +34,9 @@ class MainActivity : AppCompatActivity() {
         hostInput = findViewById(R.id.input_host)
         portInput = findViewById(R.id.input_port)
         statusText = findViewById(R.id.text_status)
+        // Versão visível na tela principal (a partir da Parte 8):
+        // o usuário confere na hora se o APK instalado é o novo.
+        findViewById<TextView>(R.id.text_version).text = "Versão ${appVersionName()}"
         val toggleButton: Button = findViewById(R.id.button_toggle)
 
         // Padrão: porta de escuta do PC no modo --android-mic (config
@@ -45,6 +48,17 @@ class MainActivity : AppCompatActivity() {
             if (running) stopMic() else startMic()
         }
         updateUi()
+    }
+
+    /** Nome da versão do APK (versionName do build.gradle), para
+     * mostrar na tela principal. */
+    private fun appVersionName(): String {
+        return try {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+        } catch (_: Exception) {
+            "?"
+        }
     }
 
     private fun startMic() {
