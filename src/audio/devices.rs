@@ -233,3 +233,74 @@ fn format_channels(channels: &[u16]) -> String {
     parts.join(", ")
 }
 
+pub fn find_input_device(selector: Option<&str>) -> Result<Device, String> {
+    find_device(Direction::Input, selector)
+}
+
+pub fn find_output_device(selector: Option<&str>) -> Result<Device, String> {
+    find_device(Direction::Output, selector)
+}
+
+fn find_device(direction: Direction, selector: Option<&str>) -> Result<Device, String> {
+    let host = cpal::default_host();
+    let trimmed = selector.map(str::trim).filter(|s| !s.is_empty());
+
+    if trimmed.is_none() || trimmed.is_some_and(|s| s.eq_ignore_ascii_case("default")) {
+        return match direction {
+            Direction::Input => host.default_input_device(),
+            Direction::Output => host.default_output_device(),
+        }
+        .ok_or_else(|| format!("nenhum dispositivo padrão de {} disponível", direction.label()));
+    }
+
+    let query = trimmed.unwrap();
+    let query_lower = query.to_lowercase();
+    let devices: Vec<Device> = match direction {
+        Direction::Input => host
+            .input_devices()
+            .map_err(|e| format!("falha ao listar entradas: {e}"))?
+            .collect(),
+        Direction::Output => host
+            .output_devices()
+            .map_err(|e| format!("falha ao listar saídas: {e}"))?
+            .collect(),
+    };
+
+    // 1) ID exato (ex.: alsa:pipewire, alsa:pulse, alsa:default)
+    for dev in &devices {
+        if dev.id().ok().is_some_and(|id| id.to_string() == query) {
+            return Ok(dev.clone());
+        }
+    }
+    // 2) Nome exato (case-insensitive)
+    for dev in &devices {
+        if dev
+            .description()
+            .ok()
+            .is_some_and(|d| d.name().eq_ignore_ascii_case(query))
+        {
+            return Ok(dev.clone());
+        }
+    }
+    // 3) Substring no id ou nome (case-insensitive)
+    for dev in &devices {
+        let id_match = dev
+            .id()
+            .ok()
+            .is_some_and(|id| id.to_string().to_lowercase().contains(&query_lower));
+        let name_match = dev
+            .description()
+            .ok()
+            .is_some_and(|d| d.name().to_lowercase().contains(&query_lower));
+        if id_match || name_match {
+            return Ok(dev.clone());
+        }
+    }
+
+    Err(format!(
+        "dispositivo de {} '{}' não encontrado (use --list-devices)",
+        direction.label(),
+        query
+    ))
+}
+
