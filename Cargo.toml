@@ -6,6 +6,7 @@ description = "Transforma um celular Android em headset virtual de PC (Linux/Win
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
+cpal = "0.18.2"
 dirs = "5"
 env_logger = "0.11"
 log = "0.4"

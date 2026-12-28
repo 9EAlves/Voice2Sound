@@ -13,12 +13,28 @@ struct Cli {
     /// Caminho alternativo para o arquivo de configuração TOML.
     #[arg(short, long)]
     config: Option<PathBuf>,
+
+    /// Lista dispositivos de entrada e saída de áudio disponíveis.
+    #[arg(long)]
+    list_devices: bool,
 }
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let cli = Cli::parse();
+
+    if cli.list_devices {
+        match audio::devices::list_devices() {
+            Ok(list) => audio::devices::print_devices(&list),
+            Err(err) => {
+                log::error!("Falha ao listar dispositivos de áudio: {}", err);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     let cfg_path = cli.config.or_else(Config::default_path);
 
     let cfg = match cfg_path.as_deref() {
@@ -39,5 +55,5 @@ fn main() {
     };
 
     debug!("Configuração efetiva: {:?}", cfg);
-    info!("Voice2Sound inicializado (estrutura base, Parte 0).");
+    info!("Voice2Sound inicializado (use --list-devices para listar dispositivos).");
 }
