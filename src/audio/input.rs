@@ -6,9 +6,7 @@ use cpal::{
 };
 use ringbuf::HeapProd;
 
-use super::processing::{push_frame_mapped, BridgeStats};
-
-const MAX_STACK_CHANNELS: usize = 16;
+use super::processing::{push_frame_mapped, AudioParams, BridgeStats, MAX_STACK_CHANNELS};
 
 pub struct InputHandle {
     pub stream: Stream,
@@ -38,7 +36,6 @@ pub fn select_input_config(
                 };
                 if replace {
                     best = Some(candidate);
-                    let _ = candidate;
                 }
             }
         }
@@ -78,17 +75,18 @@ pub fn select_input_config(
 
 pub fn start_input(
     device: &Device,
-    preferred_rate: u32,
+    config: StreamConfig,
+    sample_format: SampleFormat,
     out_channels: u16,
     prod: HeapProd<f32>,
+    params: Arc<AudioParams>,
     stats: Arc<BridgeStats>,
 ) -> Result<InputHandle, String> {
-    let (config, sample_format) = select_input_config(device, preferred_rate)?;
     let stream = match sample_format {
-        SampleFormat::F32 => build_input::<f32>(device, config, out_channels, prod, stats),
-        SampleFormat::I16 => build_input::<i16>(device, config, out_channels, prod, stats),
-        SampleFormat::I32 => build_input::<i32>(device, config, out_channels, prod, stats),
-        SampleFormat::U16 => build_input::<u16>(device, config, out_channels, prod, stats),
+        SampleFormat::F32 => build_input::<f32>(device, config, out_channels, prod, params, stats),
+        SampleFormat::I16 => build_input::<i16>(device, config, out_channels, prod, params, stats),
+        SampleFormat::I32 => build_input::<i32>(device, config, out_channels, prod, params, stats),
+        SampleFormat::U16 => build_input::<u16>(device, config, out_channels, prod, params, stats),
         other => return Err(format!("formato de entrada não suportado: {other}")),
     }?;
     stream
@@ -106,6 +104,7 @@ fn build_input<T>(
     config: StreamConfig,
     out_channels: u16,
     mut prod: HeapProd<f32>,
+    params: Arc<AudioParams>,
     stats: Arc<BridgeStats>,
 ) -> Result<Stream, String>
 where
@@ -123,19 +122,33 @@ where
                 if in_ch == 0 {
                     return;
                 }
+                let gain = params.input_gain.get();
                 let mut frame_buf = [0.0f32; MAX_STACK_CHANNELS];
                 let copy_ch = in_ch.min(MAX_STACK_CHANNELS);
                 let mut dropped = false;
+                let mut peak = 0.0f32;
+                let mut sum_sq = 0.0f32;
+                let mut count = 0usize;
 
                 for chunk in data.chunks_exact(in_ch) {
                     for (slot, &sample) in frame_buf[..copy_ch].iter_mut().zip(chunk.iter()) {
-                        *slot = f32::from_sample(sample);
+                        let s = (f32::from_sample(sample) * gain).clamp(-1.0, 1.0);
+                        *slot = s;
+                        let a = s.abs();
+                        if a > peak {
+                            peak = a;
+                        }
+                        sum_sq += s * s;
+                        count += 1;
                     }
                     if !push_frame_mapped(&mut prod, copy_ch, out_ch, &frame_buf[..copy_ch]) {
                         dropped = true;
                     }
                 }
 
+                if count > 0 {
+                    stats.input_meter.update(peak, (sum_sq / count as f32).sqrt());
+                }
                 if dropped {
                     stats.overruns.fetch_add(1, Ordering::Relaxed);
                 }

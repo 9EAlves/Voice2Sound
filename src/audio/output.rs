@@ -4,11 +4,11 @@ use cpal::{
     traits::{DeviceTrait, StreamTrait},
     BufferSize, Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
 };
-use ringbuf::HeapCons;
+use ringbuf::{traits::Observer, HeapCons};
 
-use super::processing::{pop_frame, BridgeStats};
-
-const MAX_STACK_CHANNELS: usize = 16;
+use super::processing::{
+    pop_frame, AudioParams, BridgeStats, DriftReader, MAX_STACK_CHANNELS,
+};
 
 pub struct OutputHandle {
     pub stream: Stream,
@@ -86,18 +86,54 @@ pub fn select_output_config(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn start_output(
     device: &Device,
     config: StreamConfig,
     sample_format: SampleFormat,
     cons: HeapCons<f32>,
+    out_capacity_samples: usize,
+    enable_drift_interp: bool,
+    params: Arc<AudioParams>,
     stats: Arc<BridgeStats>,
 ) -> Result<OutputHandle, String> {
     let stream = match sample_format {
-        SampleFormat::F32 => build_output::<f32>(device, config, cons, stats),
-        SampleFormat::I16 => build_output::<i16>(device, config, cons, stats),
-        SampleFormat::I32 => build_output::<i32>(device, config, cons, stats),
-        SampleFormat::U16 => build_output::<u16>(device, config, cons, stats),
+        SampleFormat::F32 => build_output::<f32>(
+            device,
+            config,
+            cons,
+            out_capacity_samples,
+            enable_drift_interp,
+            params,
+            stats,
+        ),
+        SampleFormat::I16 => build_output::<i16>(
+            device,
+            config,
+            cons,
+            out_capacity_samples,
+            enable_drift_interp,
+            params,
+            stats,
+        ),
+        SampleFormat::I32 => build_output::<i32>(
+            device,
+            config,
+            cons,
+            out_capacity_samples,
+            enable_drift_interp,
+            params,
+            stats,
+        ),
+        SampleFormat::U16 => build_output::<u16>(
+            device,
+            config,
+            cons,
+            out_capacity_samples,
+            enable_drift_interp,
+            params,
+            stats,
+        ),
         other => return Err(format!("formato de saída não suportado: {other}")),
     }?;
     stream
@@ -114,6 +150,9 @@ fn build_output<T>(
     device: &Device,
     config: StreamConfig,
     mut cons: HeapCons<f32>,
+    out_capacity_samples: usize,
+    enable_drift_interp: bool,
+    params: Arc<AudioParams>,
     stats: Arc<BridgeStats>,
 ) -> Result<Stream, String>
 where
@@ -121,6 +160,7 @@ where
 {
     let out_ch = config.channels as usize;
     let err_stats = Arc::clone(&stats);
+    let mut drift_reader = DriftReader::default();
 
     device
         .build_output_stream(
@@ -132,14 +172,37 @@ where
                     }
                     return;
                 }
+                let vol = params.output_volume.get();
                 let mut frame_buf = [0.0f32; MAX_STACK_CHANNELS];
                 let pop_ch = out_ch.min(MAX_STACK_CHANNELS);
                 let mut had_underrun = false;
+                let mut peak = 0.0f32;
+                let mut sum_sq = 0.0f32;
+                let mut count = 0usize;
+
+                let step = if enable_drift_interp {
+                    drift_reader.compute_step(cons.occupied_len(), out_capacity_samples, &stats)
+                } else {
+                    1.0
+                };
 
                 for chunk in data.chunks_exact_mut(out_ch) {
-                    if pop_frame(&mut cons, pop_ch, &mut frame_buf[..pop_ch]) {
+                    let ok = if enable_drift_interp {
+                        drift_reader.pop_frame_drifted(&mut cons, pop_ch, step, &mut frame_buf[..pop_ch])
+                    } else {
+                        pop_frame(&mut cons, pop_ch, &mut frame_buf[..pop_ch])
+                    };
+
+                    if ok {
                         for (slot, &val) in chunk.iter_mut().zip(frame_buf[..pop_ch].iter()) {
-                            *slot = T::from_sample(val);
+                            let s = (val * vol).clamp(-1.0, 1.0);
+                            *slot = T::from_sample(s);
+                            let a = s.abs();
+                            if a > peak {
+                                peak = a;
+                            }
+                            sum_sq += s * s;
+                            count += 1;
                         }
                         for slot in chunk.iter_mut().skip(pop_ch) {
                             *slot = T::EQUILIBRIUM;
@@ -152,6 +215,9 @@ where
                     }
                 }
 
+                if count > 0 {
+                    stats.output_meter.update(peak, (sum_sq / count as f32).sqrt());
+                }
                 if had_underrun {
                     stats.underruns.fetch_add(1, Ordering::Relaxed);
                 }
