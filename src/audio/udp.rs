@@ -212,6 +212,103 @@ impl UdpStats {
     }
 }
 
+/// Aprende o endereço do par a partir de um pacote recebido.
+///
+/// Regras (Parte 8 + Parte 9):
+/// - Pacote vindo da porta de escuta do celular (onde o receiver
+///   Android está ligado): usa o endereço inteiro (IP + porta).
+/// - Pacote vindo de outra porta (ex.: o microfone, que sai de uma
+///   porta efêmera): só atualiza o IP, mantendo a porta de escuta.
+///   Isso cobre a reconexão de Wi-Fi em que o celular ganha um IP
+///   novo por DHCP — o áudio do PC passa a ir para o IP novo sem
+///   reiniciar nada — sem mandar o áudio para a porta efêmera,
+///   onde ninguém escuta.
+/// - Qualquer outro caso: mantém o endereço atual.
+pub fn learn_remote(
+    current: SocketAddr,
+    from: SocketAddr,
+    phone_listen_port: u16,
+) -> SocketAddr {
+    if from.port() == phone_listen_port {
+        from
+    } else if from.ip() != current.ip() {
+        SocketAddr::new(from.ip(), current.port())
+    } else {
+        current
+    }
+}
+
+/// Estimador de RTT por eco de heartbeat (Parte 9).
+///
+/// O PC anota o instante em que enviou cada heartbeat (por seq); o
+/// celular devolve o heartbeat com a mesma seq (eco) assim que o
+/// recebe. Quando o eco chega, o RTT é o tempo entre envio e eco, e
+/// a latência de ida é estimada como RTT/2. Amostras com mais de 2 s
+/// são descartadas (eco perdido ou sessão caída).
+#[derive(Debug, Default)]
+pub struct RttEstimator {
+    pending: std::collections::VecDeque<(u16, Instant)>,
+    last_rtt: Option<Duration>,
+    samples: u64,
+    sum: Duration,
+}
+
+impl RttEstimator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Anota o envio de um heartbeat com esta seq.
+    pub fn note_sent(&mut self, seq: u16, now: Instant) {
+        self.prune(now);
+        self.pending.push_back((seq, now));
+        while self.pending.len() > 16 {
+            self.pending.pop_front();
+        }
+    }
+
+    /// Anota a chegada de um heartbeat (eco). Devolve o RTT se a
+    /// seq corresponder a um heartbeat enviado recentemente.
+    pub fn note_received(&mut self, seq: u16, now: Instant) -> Option<Duration> {
+        self.prune(now);
+        let pos = self.pending.iter().position(|(s, _)| *s == seq)?;
+        let (_, sent_at) = self.pending.remove(pos).expect("posição válida");
+        let rtt = now.duration_since(sent_at);
+        self.last_rtt = Some(rtt);
+        self.samples += 1;
+        self.sum += rtt;
+        Some(rtt)
+    }
+
+    /// Último RTT medido, em ms.
+    pub fn last_rtt_ms(&self) -> Option<f64> {
+        self.last_rtt.map(|d| d.as_secs_f64() * 1000.0)
+    }
+
+    /// RTT médio de todas as amostras, em ms.
+    pub fn avg_rtt_ms(&self) -> Option<f64> {
+        if self.samples == 0 {
+            None
+        } else {
+            Some(self.sum.as_secs_f64() * 1000.0 / self.samples as f64)
+        }
+    }
+
+    pub fn samples(&self) -> u64 {
+        self.samples
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some((_, t)) = self.pending.front() {
+            if now.duration_since(*t) > Duration::from_secs(2) {
+                self.pending.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 /// Estado da sessão com o par remoto.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -398,6 +495,9 @@ pub struct UdpTransport {
     next_timestamp: u32,
     last_rx: Option<Instant>,
     last_hb_tx: Instant,
+    /// Seq do último heartbeat enviado (Parte 9: correlação do eco
+    /// de RTT; None antes do primeiro heartbeat).
+    last_hb_seq: Option<u16>,
     stats: Arc<UdpStats>,
 }
 
@@ -414,6 +514,7 @@ impl UdpTransport {
             next_timestamp: 0,
             last_rx: None,
             last_hb_tx: Instant::now() - HEARTBEAT_INTERVAL,
+            last_hb_seq: None,
             stats,
         })
     }
@@ -450,6 +551,7 @@ impl UdpTransport {
             return Ok(false);
         }
         let pkt = Packet::heartbeat(self.next_seq, self.next_timestamp);
+        self.last_hb_seq = Some(self.next_seq);
         self.next_seq = self.next_seq.wrapping_add(1);
         let buf = pkt.encode();
         self.socket.send_to(&buf, self.remote)?;
@@ -458,6 +560,12 @@ impl UdpTransport {
             .fetch_add(1, Ordering::Relaxed);
         self.last_hb_tx = Instant::now();
         Ok(true)
+    }
+
+    /// Seq do último heartbeat enviado, se houver (Parte 9: o
+    /// RttEstimator usa-a para correlacionar o eco do celular).
+    pub fn last_heartbeat_seq(&self) -> Option<u16> {
+        self.last_hb_seq
     }
 
     /// Ajusta o timeout de leitura do socket (padrão: 100 ms no bind).
@@ -733,5 +841,68 @@ mod tests {
         assert_eq!(pkt.kind, PKT_AUDIO);
         assert_eq!(pkt.payload, pcm);
         assert_eq!(b.stats.received.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn learn_remote_uses_listen_port_source_fully() {
+        let current: SocketAddr = "192.168.1.172:4051".parse().expect("addr");
+        let from: SocketAddr = "192.168.1.174:4051".parse().expect("addr");
+        assert_eq!(learn_remote(current, from, 4051), from);
+    }
+
+    #[test]
+    fn learn_remote_keeps_port_for_ephemeral_mic_source() {
+        // Microfone do celular sai de porta efêmera: o destino do
+        // áudio do PC não pode virar essa porta (Parte 8).
+        let current: SocketAddr = "192.168.1.174:4051".parse().expect("addr");
+        let from: SocketAddr = "192.168.1.174:36668".parse().expect("addr");
+        assert_eq!(learn_remote(current, from, 4051), current);
+    }
+
+    #[test]
+    fn learn_remote_updates_ip_on_wifi_reconnect() {
+        // Celular ganhou IP novo por DHCP após a queda do Wi-Fi: o
+        // pacote do microfone (porta efêmera) traz o IP novo; a
+        // porta de escuta (4051) é mantida.
+        let current: SocketAddr = "192.168.1.174:4051".parse().expect("addr");
+        let from: SocketAddr = "192.168.1.180:36668".parse().expect("addr");
+        let learned = learn_remote(current, from, 4051);
+        assert_eq!(learned.ip().to_string(), "192.168.1.180");
+        assert_eq!(learned.port(), 4051);
+    }
+
+    #[test]
+    fn rtt_estimator_matches_echo_by_seq() {
+        let mut est = RttEstimator::new();
+        let t0 = Instant::now();
+        est.note_sent(10, t0);
+        est.note_sent(11, t0);
+        // Eco com seq desconhecida: sem amostra.
+        assert!(est.note_received(99, t0 + Duration::from_millis(5)).is_none());
+        // Eco do heartbeat 10, 12 ms depois.
+        let rtt = est
+            .note_received(10, t0 + Duration::from_millis(12))
+            .expect("rtt");
+        assert!(rtt >= Duration::from_millis(12));
+        assert!(rtt < Duration::from_millis(100));
+        assert_eq!(est.samples(), 1);
+        assert!(est.last_rtt_ms().expect("ms") >= 12.0);
+        // O mesmo eco de novo não conta duas vezes.
+        assert!(est.note_received(10, t0 + Duration::from_millis(20)).is_none());
+        assert_eq!(est.samples(), 1);
+    }
+
+    #[test]
+    fn rtt_estimator_drops_stale_pending() {
+        let mut est = RttEstimator::new();
+        let t0 = Instant::now();
+        est.note_sent(5, t0);
+        // Eco 3 s depois: o pendente expirou (> 2 s), sem amostra.
+        assert!(est
+            .note_received(5, t0 + Duration::from_secs(3))
+            .is_none());
+        assert_eq!(est.samples(), 0);
+        assert!(est.last_rtt_ms().is_none());
+        assert!(est.avg_rtt_ms().is_none());
     }
 }

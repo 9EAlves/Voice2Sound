@@ -59,6 +59,12 @@ struct Cli {
     #[arg(long)]
     pc_audio: bool,
 
+    /// Modo full-duplex (Parte 9, M3): microfone do celular -> PC
+    /// E áudio do PC -> celular num único processo, com medição de
+    /// latência (RTT), reconexão automática e reinício de streams.
+    #[arg(long)]
+    full_duplex: bool,
+
     /// IP do par remoto no modo UDP (padrão: config.toml ou 127.0.0.1).
     #[arg(long)]
     remote_ip: Option<String>,
@@ -178,6 +184,41 @@ fn main() {
             cli.duration,
         ) {
             error!("Falha no modo áudio do PC: {}", err);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if cli.full_duplex {
+        let remote_ip = cli
+            .remote_ip
+            .as_deref()
+            .unwrap_or(cfg.network.remote_ip.as_str());
+        let remote_port = cli.remote_port.unwrap_or(cfg.network.audio_out_port);
+        let listen_port = cli.listen_port.unwrap_or(cfg.network.audio_in_port);
+        let in_sel = cli
+            .input
+            .as_deref()
+            .or(cfg.devices.input.as_deref())
+            .unwrap_or("voice2sound-speaker");
+        let out_sel = cli
+            .output
+            .as_deref()
+            .or(cfg.devices.output.as_deref())
+            .unwrap_or("alsa:pipewire");
+        let input_gain = cli.input_gain.unwrap_or(cfg.audio.input_gain);
+        let output_volume = cli.output_volume.unwrap_or(cfg.audio.output_volume);
+        if let Err(err) = run_full_duplex(
+            remote_ip,
+            remote_port,
+            listen_port,
+            in_sel,
+            out_sel,
+            input_gain,
+            output_volume,
+            cli.duration,
+        ) {
+            error!("Falha no modo full-duplex: {}", err);
             std::process::exit(1);
         }
         return;
@@ -1125,6 +1166,634 @@ fn run_pc_audio(
     Ok(())
 }
 
+/// Percentual de CPU do processo entre duas amostras de ticks
+/// (utime+stime em jiffies, 100/s no Linux). Função pura, testável.
+fn cpu_usage_percent(ticks_before: u64, ticks_after: u64, elapsed: Duration) -> f32 {
+    let secs = elapsed.as_secs_f64();
+    if secs <= 0.0 {
+        return 0.0;
+    }
+    let cpu_secs = ticks_after.saturating_sub(ticks_before) as f64 / 100.0;
+    (cpu_secs / secs * 100.0) as f32
+}
+
+/// Lê utime+stime do processo em /proc/self/stat (Linux). O campo
+/// `comm` pode conter espaços e parênteses: corta no último ')' e
+/// utime/stime são os campos 14 e 15 (índices 11 e 12 após o comm).
+/// Devolve None fora do Linux ou se a leitura falhar.
+fn read_process_cpu_ticks() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let after = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    Some(utime + stime)
+}
+
+/// Medidor de CPU do processo (Parte 9): amostra a cada relatório
+/// e guarda o último percentual medido.
+struct CpuMeter {
+    last_ticks: Option<u64>,
+    last_at: Option<Instant>,
+    last_pct: Option<f32>,
+}
+
+impl CpuMeter {
+    fn new() -> Self {
+        Self {
+            last_ticks: None,
+            last_at: None,
+            last_pct: None,
+        }
+    }
+
+    /// Amostra agora; devolve o percentual desde a amostra anterior
+    /// (None na primeira amostra ou fora do Linux).
+    fn sample(&mut self) -> Option<f32> {
+        let ticks = read_process_cpu_ticks()?;
+        let now = Instant::now();
+        let pct = match (self.last_ticks, self.last_at) {
+            (Some(prev), Some(at)) => Some(cpu_usage_percent(prev, ticks, now.duration_since(at))),
+            _ => None,
+        };
+        self.last_ticks = Some(ticks);
+        self.last_at = Some(now);
+        if let Some(p) = pct {
+            self.last_pct = Some(p);
+        }
+        self.last_pct
+    }
+}
+
+/// Lado de captura do full-duplex: monitor do voice2sound-speaker
+/// (entrada CPAL) -> ring buffer estéreo de amostras f32.
+struct CaptureSide {
+    // O handle não é lido: segurá-lo mantém o stream CPAL ativo;
+    // soltá-lo (drop) para o stream. O mesmo vale para PlaybackSide.
+    #[allow(dead_code)]
+    handle: audio::input::InputHandle,
+    cons: HeapCons<f32>,
+    cap: usize,
+}
+
+/// Lado de reprodução do full-duplex: ring buffer de amostras f32
+/// (alimentado pelo jitter buffer do microfone) -> saída CPAL.
+struct PlaybackSide {
+    #[allow(dead_code)]
+    handle: audio::output::OutputHandle,
+    prod: HeapProd<f32>,
+    out_channels: u16,
+}
+
+fn open_udp_capture(
+    input_sel: &str,
+    params: Arc<audio::processing::AudioParams>,
+    stats: Arc<audio::processing::BridgeStats>,
+) -> Result<CaptureSide, String> {
+    use audio::processing::{bridge_capacity_samples, DEFAULT_BUFFER_MS, DEFAULT_SAMPLE_RATE};
+    use audio::udp::SAMPLE_RATE;
+    let in_dev = audio::devices::find_input_device(Some(input_sel)).map_err(|e| {
+        format!(
+            "{}. Dica: confira o monitor com `cargo run -- --list-devices` e `pactl list short sources | grep voice2sound`; alternativa: `pactl set-default-source voice2sound-speaker.monitor` e rode com `--input default`",
+            e
+        )
+    })?;
+    let (in_cfg, in_fmt) = audio::input::select_input_config(&in_dev, SAMPLE_RATE)?;
+    if in_cfg.sample_rate != SAMPLE_RATE {
+        return Err(format!(
+            "entrada '{}' não aceita {} Hz (escolhida {} Hz); o protótipo é fixo em 48 kHz",
+            input_sel, SAMPLE_RATE, in_cfg.sample_rate
+        ));
+    }
+    let cap = bridge_capacity_samples(DEFAULT_SAMPLE_RATE, 2, DEFAULT_BUFFER_MS);
+    let (prod, cons) = HeapRb::<f32>::new(cap).split();
+    let prod_slot = Arc::new(Mutex::new(None));
+    let handle = audio::input::start_input(
+        &in_dev,
+        in_cfg,
+        in_fmt,
+        2,
+        audio::processing::ReturnOnDrop::new(prod, Arc::clone(&prod_slot)),
+        params,
+        stats,
+    )?;
+    info!(
+        "Captura ativa: {} ({} Hz, {} ch, {}). Toque áudio no sink voice2sound-speaker.",
+        dev_label(&in_dev, "<entrada>"),
+        handle.config.sample_rate,
+        handle.config.channels,
+        handle.sample_format
+    );
+    Ok(CaptureSide {
+        handle,
+        cons,
+        cap,
+    })
+}
+
+fn open_udp_playback(
+    output_sel: &str,
+    params: Arc<audio::processing::AudioParams>,
+    stats: Arc<audio::processing::BridgeStats>,
+) -> Result<PlaybackSide, String> {
+    use audio::processing::{bridge_capacity_samples, DEFAULT_BUFFER_MS, DEFAULT_SAMPLE_RATE};
+    use audio::udp::SAMPLE_RATE;
+    let out_dev = audio::devices::find_output_device(Some(output_sel))?;
+    let (out_cfg, out_fmt) = audio::output::select_output_config(&out_dev, SAMPLE_RATE)?;
+    if out_cfg.sample_rate != SAMPLE_RATE {
+        return Err(format!(
+            "saída '{}' não aceita {} Hz (escolhida {} Hz); o protótipo é fixo em 48 kHz",
+            output_sel, SAMPLE_RATE, out_cfg.sample_rate
+        ));
+    }
+    let out_channels = out_cfg.channels;
+    let out_cap = bridge_capacity_samples(DEFAULT_SAMPLE_RATE, out_channels, DEFAULT_BUFFER_MS);
+    let (prod, cons) = HeapRb::<f32>::new(out_cap).split();
+    let cons_slot = Arc::new(Mutex::new(None));
+    let handle = audio::output::start_output(
+        &out_dev,
+        out_cfg,
+        out_fmt,
+        audio::processing::ReturnOnDrop::new(cons, Arc::clone(&cons_slot)),
+        out_cap,
+        true,
+        params,
+        stats,
+    )?;
+    info!(
+        "Saída ativa: {} ({} Hz, {} ch, {}). Defina o sink padrão como voice2sound-mic-sink para o Discord ver Voice2Sound-Mic.",
+        dev_label(&out_dev, "<saída>"),
+        handle.config.sample_rate,
+        handle.config.channels,
+        handle.sample_format
+    );
+    Ok(PlaybackSide {
+        handle,
+        prod,
+        out_channels,
+    })
+}
+
+/// Parte 9 (M3): full-duplex — microfone do celular -> PC E áudio
+/// do PC -> celular num único processo, com um único UdpTransport.
+///
+/// Reutiliza o jitter buffer + PLC da Parte 6, o emissor corrigido
+/// da Parte 8 (quadros inteiros de 5 ms) e o DriftReader da Parte 4
+/// (ativo na saída do microfone). As duas direções são
+/// independentes: se a captura falhar, a reprodução continua (e
+/// vice-versa); cada lado reinicia sozinho com backoff exponencial.
+///
+/// Estabilidade / reconexão:
+/// - A sessão UDP (heartbeat 1 s, caída após 3 s) nunca encerra o
+///   processo: em Down o loop continua enviando heartbeats para o
+///   último endereço conhecido; quando os pacotes voltam, a sessão
+///   volta a Alive e o jitter buffer do microfone é reiniciado
+///   (seq antigas não geram PLC em rajada).
+/// - O endereço remoto é reaprendido a cada pacote (ver
+///   `learn_remote`): se o celular ganhar um IP novo por DHCP após
+///   a queda do Wi-Fi, o áudio do PC passa a ir para o IP novo
+///   sem reiniciar nada.
+///
+/// Latência (Parte 9): o celular devolve cada heartbeat com a mesma
+/// seq (eco); o RTT é medido no PC e a latência de ida é estimada
+/// como RTT/2. O jitter buffer (~30 ms) e os buffers CPAL somam a
+/// essa rede: o critério é < 100 ms por direção no Wi-Fi.
+/// O CPU do processo é medido via /proc/self/stat e logado.
+fn run_full_duplex(
+    remote_ip: &str,
+    remote_port: u16,
+    listen_port: u16,
+    input_sel: &str,
+    output_sel: &str,
+    input_gain: f32,
+    output_volume: f32,
+    duration_secs: Option<u64>,
+) -> Result<(), String> {
+    use audio::processing::{
+        push_frame_mapped, AudioParams, Backoff, BridgeStats, DriftController,
+    };
+    use audio::udp::{
+        bytes_to_i16, learn_remote, JitterBuffer, RttEstimator, SessionState, UdpStats,
+        UdpTransport, FRAME_BYTES_MONO, FRAME_BYTES_STEREO, PKT_AUDIO, PKT_HEARTBEAT,
+    };
+
+    let remote: std::net::SocketAddr = format!("{}:{}", remote_ip, remote_port)
+        .parse()
+        .map_err(|e| format!("endereço do celular inválido {}:{}: {}", remote_ip, remote_port, e))?;
+    let stats = Arc::new(UdpStats::default());
+    let mut transport = UdpTransport::bind(listen_port, remote, Arc::clone(&stats))
+        .map_err(|e| format!("falha ao abrir UDP na porta {}: {}", listen_port, e))?;
+    transport
+        .set_read_timeout(Duration::from_millis(5))
+        .map_err(|e| format!("falha ao ajustar timeout UDP: {}", e))?;
+    info!(
+        "Full-duplex: escutando :{}, celular em {} (mic -> PC e áudio do PC -> celular no mesmo processo). Rode o app Android apontando para este PC.",
+        listen_port, remote
+    );
+
+    let params = Arc::new(AudioParams::new(input_gain, output_volume));
+    let bridge_stats = Arc::new(BridgeStats::default());
+
+    // Abre os dois lados; se um falhar na largada, o outro continua
+    // e o que falhou é tentado de novo com backoff no loop.
+    let mut capture: Option<CaptureSide> =
+        match open_udp_capture(input_sel, params.clone(), bridge_stats.clone()) {
+            Ok(c) => Some(c),
+            Err(err) => {
+                warn!("Captura indisponível na largada: {}. Tentando de novo com backoff.", err);
+                None
+            }
+        };
+    let mut playback: Option<PlaybackSide> =
+        match open_udp_playback(output_sel, params.clone(), bridge_stats.clone()) {
+            Ok(p) => Some(p),
+            Err(err) => {
+                warn!("Reprodução indisponível na largada: {}. Tentando de novo com backoff.", err);
+                None
+            }
+        };
+    if capture.is_none() && playback.is_none() {
+        return Err(
+            "nem a captura nem a reprodução puderam ser abertas; confira os dispositivos com --list-devices"
+                .to_string(),
+        );
+    }
+
+    let phone_listen_port = remote_port;
+    let mut mic_jb: Option<JitterBuffer> = None;
+    let mut jb_channels: u16 = 1;
+    let mut last_seq: Option<u16> = None;
+    let mut last_played_seq: Option<u16> = None;
+    let mut last_state = SessionState::Waiting;
+    let mut was_down = false;
+    let mut reconnects: u64 = 0;
+    let mut rtt = RttEstimator::new();
+    let mut cpu_meter = CpuMeter::new();
+    // Drift do lado de envio (PC -> celular): ocupação do ring de
+    // captura suavizada pelo DriftController; o descarte de backlog
+    // já limita o atraso, aqui o valor só é medido e logado.
+    let mut send_drift = DriftController::default();
+    let mut send_drift_ppm: i32 = 0;
+    let start = Instant::now();
+    let mut last_report = Instant::now();
+    let mut mic_frames_rx: u64 = 0;
+    let mut mic_frames_played: u64 = 0;
+    let mut pc_frames_sent: u64 = 0;
+    let mut pc_frames_dropped: u64 = 0;
+    let mut pc_underruns: u64 = 0;
+    let mut hb_err_logged = false;
+    let mut send_err_logged = false;
+    let mut in_backoff = Backoff::default();
+    let mut out_backoff = Backoff::default();
+    let mut in_retry_at: Option<Instant> = None;
+    let mut out_retry_at: Option<Instant> = None;
+
+    loop {
+        if let Some(secs) = duration_secs {
+            if start.elapsed() >= Duration::from_secs(secs) {
+                info!("Tempo limite de {}s atingido. Encerrando.", secs);
+                break;
+            }
+        }
+        let now = Instant::now();
+
+        // Captura falhou ou nunca abriu: reinicia só ela, com backoff.
+        if capture.is_none() || bridge_stats.input_error.load(Ordering::Acquire) {
+            if in_retry_at.is_none_or(|t| now >= t) {
+                drop(capture.take());
+                match open_udp_capture(input_sel, params.clone(), bridge_stats.clone()) {
+                    Ok(c) => {
+                        capture = Some(c);
+                        bridge_stats.clear_input_error();
+                        in_backoff.reset();
+                        in_retry_at = None;
+                        info!("Captura (áudio do PC) reiniciada.");
+                    }
+                    Err(err) => {
+                        let delay = in_backoff.next_delay();
+                        warn!(
+                            "Captura indisponível: {}. Nova tentativa em {} ms.",
+                            err,
+                            delay.as_millis()
+                        );
+                        in_retry_at = Some(now + delay);
+                    }
+                }
+            }
+        }
+        // Reprodução falhou ou nunca abriu: reinicia só ela, com backoff.
+        if playback.is_none() || bridge_stats.output_error.load(Ordering::Acquire) {
+            if out_retry_at.is_none_or(|t| now >= t) {
+                drop(playback.take());
+                match open_udp_playback(output_sel, params.clone(), bridge_stats.clone()) {
+                    Ok(p) => {
+                        playback = Some(p);
+                        bridge_stats.clear_output_error();
+                        out_backoff.reset();
+                        out_retry_at = None;
+                        info!("Reprodução (microfone do celular) reiniciada.");
+                    }
+                    Err(err) => {
+                        let delay = out_backoff.next_delay();
+                        warn!(
+                            "Reprodução indisponível: {}. Nova tentativa em {} ms.",
+                            err,
+                            delay.as_millis()
+                        );
+                        out_retry_at = Some(now + delay);
+                    }
+                }
+            }
+        }
+
+        // Recebe pacotes do celular (timeout de 5 ms, não trava o envio).
+        match transport.recv_packet() {
+            Ok(Some((pkt, from))) => {
+                // Reaprende o endereço remoto (IP novo após reconexão
+                // de Wi-Fi; nunca a porta efêmera do microfone).
+                let learned = learn_remote(transport.remote(), from, phone_listen_port);
+                if learned != transport.remote() {
+                    transport.set_remote(learned);
+                    info!("Celular detectado em {}", learned);
+                }
+                if pkt.kind == PKT_AUDIO {
+                    mic_frames_rx += 1;
+                    if let Some(prev) = last_seq {
+                        let gap = audio::udp::seq_diff(pkt.seq, prev);
+                        if gap > 1 {
+                            stats
+                                .lost
+                                .fetch_add((gap - 1) as u64, Ordering::Relaxed);
+                        } else if gap < 0 {
+                            stats.out_of_order.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    last_seq = Some(pkt.seq);
+                    let stereo = pkt.is_stereo();
+                    let in_channels: u16 = if stereo { 2 } else { 1 };
+                    let expected_len = if stereo {
+                        FRAME_BYTES_STEREO
+                    } else {
+                        FRAME_BYTES_MONO
+                    };
+                    if pkt.payload.len() != expected_len {
+                        warn!(
+                            "Pacote de áudio seq={} com {} bytes (esperado {}); descartado.",
+                            pkt.seq,
+                            pkt.payload.len(),
+                            expected_len
+                        );
+                    } else {
+                        if mic_jb.is_none() {
+                            mic_jb = Some(JitterBuffer::new(in_channels));
+                            jb_channels = in_channels;
+                            info!(
+                                "Primeiro quadro do celular: seq={} {} ({} bytes).",
+                                pkt.seq,
+                                if stereo { "estéreo" } else { "mono" },
+                                pkt.payload.len()
+                            );
+                        }
+                        if let Ok(samples) = bytes_to_i16(&pkt.payload) {
+                            let mut peak = 0.0f32;
+                            let mut sum_sq = 0.0f32;
+                            for &s in &samples {
+                                let v = (s as f32 / 32768.0).abs();
+                                if v > peak {
+                                    peak = v;
+                                }
+                                sum_sq += v * v;
+                            }
+                            if !samples.is_empty() {
+                                bridge_stats.input_meter.update(
+                                    peak,
+                                    (sum_sq / samples.len() as f32).sqrt(),
+                                );
+                            }
+                            if let Some(jb) = mic_jb.as_mut() {
+                                match jb.push(pkt.seq, &samples) {
+                                    audio::udp::PushOutcome::Late => {
+                                        stats.dropped_late.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    audio::udp::PushOutcome::Duplicate => {}
+                                    audio::udp::PushOutcome::Accepted => {}
+                                }
+                            }
+                        }
+                    }
+                } else if pkt.kind == PKT_HEARTBEAT {
+                    // Eco do heartbeat: mede o RTT da rede.
+                    if let Some(d) = rtt.note_received(pkt.seq, Instant::now()) {
+                        debug!(
+                            "Eco de heartbeat seq={}: RTT {:.1} ms (ida ~{:.1} ms)",
+                            pkt.seq,
+                            d.as_secs_f64() * 1000.0,
+                            d.as_secs_f64() * 500.0
+                        );
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warn!("Erro ao receber UDP: {}", err),
+        }
+
+        // Transição de sessão: Down -> Alive = reconexão (Wi-Fi caiu
+        // e voltou). Reinicia o jitter buffer do microfone para as
+        // seq antigas não virarem PLC em rajada; nada mais precisa
+        // ser reiniciado — o envio continua para o endereço atual.
+        let state = transport.session_state();
+        if state != last_state {
+            info!("Sessão UDP: {:?} -> {:?}", last_state, state);
+            if state == SessionState::Alive && was_down {
+                reconnects += 1;
+                mic_jb = None;
+                last_seq = None;
+                last_played_seq = None;
+                info!(
+                    "Sessão restabelecida (reconexão #{}): jitter buffer do mic reiniciado; o áudio volta sozinho, sem reiniciar o app nem o PC.",
+                    reconnects
+                );
+            }
+            if state == SessionState::Down {
+                was_down = true;
+            }
+            last_state = state;
+        }
+
+        // Esvazia o jitter buffer do microfone para a saída (com
+        // DriftReader ativo na saída — compensação de drift).
+        if let (Some(jb), Some(pb)) = (mic_jb.as_mut(), playback.as_mut()) {
+            while let Some(frame) = jb.pop_frame() {
+                if let Some(prev) = last_played_seq {
+                    if audio::udp::seq_diff(frame.seq, prev) != 1 {
+                        debug!(
+                            "Sequência de reprodução: {} após {} (PLC={})",
+                            frame.seq, prev, frame.plc
+                        );
+                    }
+                }
+                last_played_seq = Some(frame.seq);
+                if frame.plc {
+                    stats.plc_frames.fetch_add(1, Ordering::Relaxed);
+                }
+                let gain = params.input_gain.get();
+                let frame_f32: Vec<f32> = frame
+                    .samples
+                    .iter()
+                    .map(|&s| (s as f32 / 32768.0 * gain).clamp(-1.0, 1.0))
+                    .collect();
+                let mut dropped = false;
+                let in_ch = jb_channels as usize;
+                for chunk in frame_f32.chunks_exact(in_ch) {
+                    if !push_frame_mapped(
+                        &mut pb.prod,
+                        in_ch,
+                        pb.out_channels as usize,
+                        chunk,
+                    ) {
+                        dropped = true;
+                    }
+                }
+                if dropped {
+                    bridge_stats.overruns.fetch_add(1, Ordering::Relaxed);
+                }
+                mic_frames_played += 1;
+            }
+        }
+
+        // Envia o áudio do PC (captura -> quadros inteiros de 5 ms).
+        if let Some(cap) = capture.as_mut() {
+            let cap_total = cap.cap;
+            send_drift_ppm = (send_drift
+                .update_delta(cap.cons.occupied_len() as f64 / cap_total as f64)
+                * 1_000_000.0) as i32;
+            let mut dropped_now = 0;
+            while dropped_now < 4 && cap.cons.occupied_len() > cap_total / 2 {
+                let mut tmp = [0.0f32; PC_AUDIO_FRAME_SAMPLES];
+                if pop_full_stereo_frame(&mut cap.cons, &mut tmp) {
+                    pc_frames_dropped += 1;
+                    dropped_now += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut sent_now = 0;
+            let mut saw_empty = false;
+            for _ in 0..2 {
+                let mut frame = [0.0f32; PC_AUDIO_FRAME_SAMPLES];
+                if !pop_full_stereo_frame(&mut cap.cons, &mut frame) {
+                    saw_empty = true;
+                    break;
+                }
+                let mut peak = 0.0f32;
+                let mut sum_sq = 0.0f32;
+                for &s in &frame {
+                    let a = s.abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                    sum_sq += s * s;
+                }
+                bridge_stats
+                    .output_meter
+                    .update(peak, (sum_sq / frame.len() as f32).sqrt());
+                let pcm = pack_stereo_frame(&frame, params.output_volume.get());
+                match transport.send_audio(true, &pcm) {
+                    Ok(()) => {
+                        send_err_logged = false;
+                        pc_frames_sent += 1;
+                        sent_now += 1;
+                    }
+                    Err(err) => {
+                        if !send_err_logged {
+                            warn!("Falha ao enviar quadro UDP: {}", err);
+                            send_err_logged = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if sent_now == 0 && saw_empty {
+                pc_underruns += 1;
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        // Heartbeat de volta para o celular (1/s); anota a seq para
+        // medir o RTT quando o eco voltar.
+        match transport.send_heartbeat_if_due() {
+            Ok(true) => {
+                if let Some(seq) = transport.last_heartbeat_seq() {
+                    rtt.note_sent(seq, Instant::now());
+                }
+                hb_err_logged = false;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if !hb_err_logged {
+                    warn!("Falha ao enviar heartbeat ao celular: {}", err);
+                    hb_err_logged = true;
+                }
+            }
+        }
+
+        if last_report.elapsed() >= Duration::from_secs(2) {
+            let (mic_peak, mic_rms) = bridge_stats.input_meter.take_snapshot();
+            let (cap_peak, cap_rms) = bridge_stats.output_meter.take_snapshot();
+            let rtt_txt = rtt
+                .last_rtt_ms()
+                .map(|v| format!("{:.1}", v))
+                .unwrap_or_else(|| "-".to_string());
+            let oneway_txt = rtt
+                .last_rtt_ms()
+                .map(|v| format!("{:.1}", v / 2.0))
+                .unwrap_or_else(|| "-".to_string());
+            let cpu_txt = cpu_meter
+                .sample()
+                .map(|v| format!("{:.0}%", v))
+                .unwrap_or_else(|| "-".to_string());
+            info!(
+                "Full-duplex mic rx={} quadros={} plc={} VU mic={:+.1}/{:+.1} dBFS | pc tx={} descartados={} underruns={} VU cap={:+.1}/{:+.1} dBFS | rtt={}ms (ida~{}ms) | cpu={} | drift mic={:+}ppm pc={:+}ppm | sessão={:?} reconexões={}",
+                mic_frames_rx,
+                mic_frames_played,
+                stats.plc_frames.load(Ordering::Relaxed),
+                audio::processing::linear_to_dbfs(mic_peak),
+                audio::processing::linear_to_dbfs(mic_rms),
+                pc_frames_sent,
+                pc_frames_dropped,
+                pc_underruns,
+                audio::processing::linear_to_dbfs(cap_peak),
+                audio::processing::linear_to_dbfs(cap_rms),
+                rtt_txt,
+                oneway_txt,
+                cpu_txt,
+                bridge_stats.drift_ppm.load(Ordering::Relaxed),
+                send_drift_ppm,
+                transport.session_state(),
+                reconnects
+            );
+            last_report = Instant::now();
+        }
+    }
+
+    drop(capture.take());
+    drop(playback.take());
+    info!(
+        "Full-duplex encerrado. Mic: {} quadros recebidos, {} reproduzidos. PC: {} quadros enviados ({} descartados). Reconexões: {}. RTT médio: {} ms ({} amostras). {}",
+        mic_frames_rx,
+        mic_frames_played,
+        pc_frames_sent,
+        pc_frames_dropped,
+        reconnects,
+        rtt.avg_rtt_ms()
+            .map(|v| format!("{:.1}", v))
+            .unwrap_or_else(|| "-".to_string()),
+        rtt.samples(),
+        stats.summary()
+    );
+    Ok(())
+}
+
 fn run_local_duplex(
     input_sel: Option<&str>,
     output_sel: Option<&str>,
@@ -1355,6 +2024,17 @@ mod tests {
     /// Bug da Parte 8: o emissor retirava só 2 amostras por quadro
     /// (pop_frame) e empacotava 480 — o buffer enchia e o envio
     /// travava. pop_full_stereo_frame deve retirar um quadro inteiro.
+    #[test]
+    fn cpu_usage_percent_computes() {
+        // 100 ticks (1 s de CPU) em 2 s de parede = 50%.
+        assert!((cpu_usage_percent(1000, 1100, Duration::from_secs(2)) - 50.0).abs() < 0.01);
+        // Sem avanço de ticks = 0%; sem tempo = 0% (sem divisão por zero).
+        assert_eq!(cpu_usage_percent(1000, 1000, Duration::from_secs(2)), 0.0);
+        assert_eq!(cpu_usage_percent(1000, 1100, Duration::from_secs(0)), 0.0);
+        // 200 ticks em 1 s = 200% (mais de um núcleo trabalhando).
+        assert!((cpu_usage_percent(0, 200, Duration::from_secs(1)) - 200.0).abs() < 0.01);
+    }
+
     #[test]
     fn pop_full_stereo_frame_drains_whole_5ms_packet() {
         use audio::processing::push_frame_mapped;

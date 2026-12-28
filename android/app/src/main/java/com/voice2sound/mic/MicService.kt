@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -12,6 +13,7 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 
@@ -21,11 +23,30 @@ import androidx.core.app.NotificationCompat
  *
  * AudioRecord com fonte VOICE_COMMUNICATION (usa o AEC do hardware),
  * mono PCM s16le 48 kHz, quadros de 5 ms (240 amostras = 480 bytes).
- * AudioTrack com PERFORMANCE_MODE_LOW_LATENCY, uso VOICE_COMMUNICATION,
- * estéreo PCM s16le 48 kHz, quadros de 5 ms (480 amostras = 960 bytes).
- * O foreground service (tipos microphone + mediaPlayback) mantém
- * captura e reprodução com a tela apagada, dentro das regras de
- * segundo plano do Android.
+ * AudioTrack com PERFORMANCE_MODE_LOW_LATENCY, estéreo PCM s16le
+ * 48 kHz, quadros de 5 ms (480 amostras = 960 bytes).
+ *
+ * Parte 9 — volume baixo corrigido: a reprodução usava
+ * USAGE_VOICE_COMMUNICATION e o Android roteava o áudio para o
+ * alto-falante do ouvido, no volume de ligação. Agora usa
+ * USAGE_MEDIA + CONTENT_TYPE_MUSIC: sai no alto-falante do celular,
+ * no volume de mídia. O microfone continua VOICE_COMMUNICATION
+ * (AEC do hardware); os dois modos coexistem — o caminho do mic
+ * mantém o cancelamento de eco, e a reprodução deixa de acionar o
+ * roteamento de "em ligação". Troca conhecida: como a reprodução
+ * não está mais no caminho de voz, a eficácia do AEC pode variar
+ * conforme o aparelho; se aparecer eco no Discord, é esse o motivo
+ * a investigar primeiro. E, se houver uma ligação telefônica de
+ * verdade, a mídia pode ser atenuada pelo sistema.
+ *
+ * O foreground service (tipos microphone + mediaPlayback) e o
+ * WakeLock parcial (Parte 9) mantêm captura e reprodução com a
+ * tela apagada, dentro das regras de segundo plano do Android.
+ * Reconexão: UDP não tem conexão — se o Wi-Fi cair, os envios
+ * falham silenciosamente e o loop continua; quando a rede volta,
+ * os pacotes voltam a fluir sozinhos, sem reiniciar o serviço.
+ * (Se o IP do PC mudar após a queda, o IP precisa ser digitado
+ * de novo no app; a descoberta automática é uma feature futura.)
  */
 class MicService : Service() {
 
@@ -42,6 +63,9 @@ class MicService : Service() {
     private var captureThread: Thread? = null
     private var playbackThread: Thread? = null
     private var audioReceiver: UdpAudioReceiver? = null
+    // WakeLock parcial (Parte 9): mantém a CPU acordada com a tela
+    // apagada para captura/reprodução não cortarem no Doze.
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -56,6 +80,13 @@ class MicService : Service() {
         startForeground(NOTIFICATION_ID, buildNotification(host, port))
         if (running) return START_STICKY
         running = true
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = powerManager.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK, "Voice2Sound::audio"
+        ).apply {
+            setReferenceCounted(false)
+            acquire()
+        }
         captureThread = Thread({ captureLoop(host, port) }, "v2s-mic-capture").also { it.start() }
         // Parte 8: reprodução do áudio do PC (escuta na porta 4051, a
         // audio_out_port do PC; heartbeats voltam para a porta do PC).
@@ -71,6 +102,8 @@ class MicService : Service() {
         playbackThread?.join(1000)
         captureThread = null
         playbackThread = null
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wakeLock = null
         super.onDestroy()
     }
 
@@ -92,8 +125,10 @@ class MicService : Service() {
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    // Parte 9: USAGE_MEDIA (antes VOICE_COMMUNICATION,
+                    // que roteava para o ouvido no volume de ligação).
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
             )
             .setAudioFormat(

@@ -7,6 +7,7 @@ Headset virtual bidirecional entre Android e PC (Linux primeiro, Windows depois)
 - **Parte 6:** Transporte UDP (cabeçalho de 12 bytes, heartbeat, jitter buffer, PLC). Verificado no s-mint com dois processos.
 - **Parte 7:** Microfone do celular → PC. App Android mínimo em `android/` (Kotlin, AudioRecord `VOICE_COMMUNICATION`, 48 kHz mono, UDP) e modo `--android-mic` no PC, que escreve no sink `voice2sound-mic-sink` (ver `docs/android-mic.md`). Warnings da Parte 6 resolvidos (0 warnings em `cargo check` e `cargo check --tests`).
 - **Parte 8:** Áudio do PC → celular. Modo `--pc-audio` no PC, que captura o monitor de `voice2sound-speaker` e envia UDP estéreo (ver `docs/pc-audio.md`); o app Android agora também reproduz com `AudioTrack` (`PERFORMANCE_MODE_LOW_LATENCY`, uso `VOICE_COMMUNICATION`).
+- **Parte 9:** Full-duplex e estabilidade (M3). Modo `--full-duplex` no PC: microfone do celular → PC E áudio do PC → celular num único processo, com medição de latência (RTT por eco de heartbeat), reconexão automática de Wi-Fi e reinício independente de cada direção (ver `docs/full-duplex.md`). Volume baixo corrigido: a reprodução no celular agora usa `USAGE_MEDIA` (alto-falante, volume de mídia) em vez de `VOICE_COMMUNICATION` (ouvido, volume de ligação). App versão 0.9.0.
 
 ## Verificação
 ```bash

@@ -60,6 +60,9 @@ class UdpAudioReceiver(
     private var expectedSeq: Int? = null
     private var lastFrame = ShortArray(FRAME_SAMPLES * 2)
     private var consecutivePlc = 0
+    // Seq dos heartbeats periódicos deste receiver (o eco de heartbeat
+    // da Parte 9 usa a seq do heartbeat recebido do PC, não esta).
+    private var hbSeq = 0
 
     fun start() {
         if (running) return
@@ -96,6 +99,14 @@ class UdpAudioReceiver(
                     if (socket.isClosed) return
                 }
                 if (packet.length >= HEADER_LEN) {
+                    // Eco de heartbeat (Parte 9): o PC mede o RTT da
+                    // rede devolvendo o heartbeat com a mesma seq.
+                    // Responde na hora, sem esperar o heartbeat de 1 s.
+                    if (packet.data[1] == PKT_HEARTBEAT) {
+                        val hbSeqEcho = ((packet.data[2].toInt() and 0xFF) shl 8) or
+                            (packet.data[3].toInt() and 0xFF)
+                        sendHeartbeat(socket, pcAddress, hbSeqEcho)
+                    }
                     handlePacket(packet.data, packet.length)?.let { samples ->
                         received++
                         pushFrame(samples.first, samples.second)
@@ -104,7 +115,8 @@ class UdpAudioReceiver(
                 drain()
                 val now = System.currentTimeMillis()
                 if (now - lastHeartbeat >= 1000) {
-                    sendHeartbeat(socket, pcAddress)
+                    sendHeartbeat(socket, pcAddress, hbSeq)
+                    hbSeq = (hbSeq + 1) and 0xFFFF
                     lastHeartbeat = now
                 }
                 if (now - lastLog >= 5000) {
@@ -133,7 +145,10 @@ class UdpAudioReceiver(
         val flags = bb.get()
         if (kind == PKT_HEARTBEAT) return null
         if (kind != PKT_AUDIO) return null
-        if (flags and FLAG_STEREO == 0.toByte()) {
+        // Correção pendente desde a Parte 8 (aplicada localmente no
+        // s-mint com sed, nunca commitada): `and` bit a bit entre
+        // Byte e Byte não compila em Kotlin — converte para Int.
+        if ((flags.toInt() and FLAG_STEREO.toInt()) == 0) {
             Log.w(TAG, "Pacote de áudio mono recebido no modo estéreo; ignorado.")
             return null
         }
@@ -198,11 +213,11 @@ class UdpAudioReceiver(
         }
     }
 
-    private fun sendHeartbeat(socket: DatagramSocket, pcAddress: InetAddress) {
+    private fun sendHeartbeat(socket: DatagramSocket, pcAddress: InetAddress, seq: Int) {
         val buf = ByteBuffer.allocate(HEADER_LEN).order(ByteOrder.BIG_ENDIAN)
         buf.put(PROTOCOL_VERSION)
         buf.put(PKT_HEARTBEAT)
-        buf.putShort(0)
+        buf.putShort((seq and 0xFFFF).toShort())
         buf.putInt(0)
         buf.put(0)
         buf.put(0)
