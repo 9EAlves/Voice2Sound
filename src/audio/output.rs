@@ -7,7 +7,7 @@ use cpal::{
 use ringbuf::{traits::Observer, HeapCons};
 
 use super::processing::{
-    pop_frame, AudioParams, BridgeStats, DriftReader, MAX_STACK_CHANNELS,
+    pop_frame, AudioParams, BridgeStats, DriftReader, ReturnOnDrop, MAX_STACK_CHANNELS,
 };
 
 pub struct OutputHandle {
@@ -91,7 +91,7 @@ pub fn start_output(
     device: &Device,
     config: StreamConfig,
     sample_format: SampleFormat,
-    cons: HeapCons<f32>,
+    cons: ReturnOnDrop<HeapCons<f32>>,
     out_capacity_samples: usize,
     enable_drift_interp: bool,
     params: Arc<AudioParams>,
@@ -149,7 +149,7 @@ pub fn start_output(
 fn build_output<T>(
     device: &Device,
     config: StreamConfig,
-    mut cons: HeapCons<f32>,
+    mut cons: ReturnOnDrop<HeapCons<f32>>,
     out_capacity_samples: usize,
     enable_drift_interp: bool,
     params: Arc<AudioParams>,
@@ -161,6 +161,9 @@ where
     let out_ch = config.channels as usize;
     let err_stats = Arc::clone(&stats);
     let mut drift_reader = DriftReader::default();
+    let prime_threshold = (out_capacity_samples * 3) / 10; // ~24 ms em buffer de 80 ms
+    let mut primed = prime_threshold == 0;
+    let mut last_frame = [0.0f32; MAX_STACK_CHANNELS];
 
     device
         .build_output_stream(
@@ -172,6 +175,24 @@ where
                     }
                     return;
                 }
+                let Some(rb_cons) = cons.get_mut() else {
+                    for s in data.iter_mut() {
+                        *s = T::EQUILIBRIUM;
+                    }
+                    return;
+                };
+
+                // Pré-preenchimento inicial: emite silêncio sem contar underrun.
+                if !primed {
+                    if rb_cons.occupied_len() < prime_threshold {
+                        for s in data.iter_mut() {
+                            *s = T::EQUILIBRIUM;
+                        }
+                        return;
+                    }
+                    primed = true;
+                }
+
                 let vol = params.output_volume.get();
                 let mut frame_buf = [0.0f32; MAX_STACK_CHANNELS];
                 let pop_ch = out_ch.min(MAX_STACK_CHANNELS);
@@ -181,21 +202,26 @@ where
                 let mut count = 0usize;
 
                 let step = if enable_drift_interp {
-                    drift_reader.compute_step(cons.occupied_len(), out_capacity_samples, &stats)
+                    drift_reader.compute_step(rb_cons.occupied_len(), out_capacity_samples, &stats)
                 } else {
                     1.0
                 };
 
                 for chunk in data.chunks_exact_mut(out_ch) {
                     let ok = if enable_drift_interp {
-                        drift_reader.pop_frame_drifted(&mut cons, pop_ch, step, &mut frame_buf[..pop_ch])
+                        drift_reader.pop_frame_drifted(rb_cons, pop_ch, step, &mut frame_buf[..pop_ch])
                     } else {
-                        pop_frame(&mut cons, pop_ch, &mut frame_buf[..pop_ch])
+                        pop_frame(rb_cons, pop_ch, &mut frame_buf[..pop_ch])
                     };
 
                     if ok {
-                        for (slot, &val) in chunk.iter_mut().zip(frame_buf[..pop_ch].iter()) {
+                        for (i, (slot, &val)) in chunk
+                            .iter_mut()
+                            .zip(frame_buf[..pop_ch].iter())
+                            .enumerate()
+                        {
                             let s = (val * vol).clamp(-1.0, 1.0);
+                            last_frame[i] = s;
                             *slot = T::from_sample(s);
                             let a = s.abs();
                             if a > peak {
@@ -208,7 +234,13 @@ where
                             *slot = T::EQUILIBRIUM;
                         }
                     } else {
-                        for slot in chunk.iter_mut() {
+                        // Fade suave em underrun para evitar estalo.
+                        for (i, slot) in chunk.iter_mut().take(pop_ch).enumerate() {
+                            let s = last_frame[i] * 0.85;
+                            last_frame[i] = if s.abs() < 1e-4 { 0.0 } else { s };
+                            *slot = T::from_sample(last_frame[i]);
+                        }
+                        for slot in chunk.iter_mut().skip(pop_ch) {
                             *slot = T::EQUILIBRIUM;
                         }
                         had_underrun = true;

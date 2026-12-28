@@ -6,7 +6,9 @@ use cpal::{
 };
 use ringbuf::HeapProd;
 
-use super::processing::{push_frame_mapped, AudioParams, BridgeStats, MAX_STACK_CHANNELS};
+use super::processing::{
+    push_frame_mapped, AudioParams, BridgeStats, ReturnOnDrop, MAX_STACK_CHANNELS,
+};
 
 pub struct InputHandle {
     pub stream: Stream,
@@ -78,7 +80,7 @@ pub fn start_input(
     config: StreamConfig,
     sample_format: SampleFormat,
     out_channels: u16,
-    prod: HeapProd<f32>,
+    prod: ReturnOnDrop<HeapProd<f32>>,
     params: Arc<AudioParams>,
     stats: Arc<BridgeStats>,
 ) -> Result<InputHandle, String> {
@@ -103,7 +105,7 @@ fn build_input<T>(
     device: &Device,
     config: StreamConfig,
     out_channels: u16,
-    mut prod: HeapProd<f32>,
+    mut prod: ReturnOnDrop<HeapProd<f32>>,
     params: Arc<AudioParams>,
     stats: Arc<BridgeStats>,
 ) -> Result<Stream, String>
@@ -122,6 +124,9 @@ where
                 if in_ch == 0 {
                     return;
                 }
+                let Some(rb_prod) = prod.get_mut() else {
+                    return;
+                };
                 let gain = params.input_gain.get();
                 let mut frame_buf = [0.0f32; MAX_STACK_CHANNELS];
                 let copy_ch = in_ch.min(MAX_STACK_CHANNELS);
@@ -141,7 +146,7 @@ where
                         sum_sq += s * s;
                         count += 1;
                     }
-                    if !push_frame_mapped(&mut prod, copy_ch, out_ch, &frame_buf[..copy_ch]) {
+                    if !push_frame_mapped(rb_prod, copy_ch, out_ch, &frame_buf[..copy_ch]) {
                         dropped = true;
                     }
                 }

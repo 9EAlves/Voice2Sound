@@ -3,7 +3,7 @@ mod config;
 
 use std::{
     path::PathBuf,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -12,7 +12,7 @@ use clap::Parser;
 use config::Config;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use log::{debug, error, info, warn};
-use ringbuf::{traits::Split, HeapRb};
+use ringbuf::{traits::Split, HeapCons, HeapProd, HeapRb};
 
 #[derive(Debug, Parser)]
 #[command(name = "voice2sound", version, about)]
@@ -92,6 +92,262 @@ fn main() {
     }
 }
 
+struct DuplexSession {
+    input_handle: Option<audio::input::InputHandle>,
+    output_handle: Option<audio::output::OutputHandle>,
+    resampler_worker: Option<audio::processing::ResamplerWorker>,
+    prod_slot: Arc<Mutex<Option<HeapProd<f32>>>>,
+    cons_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
+    stats: Arc<audio::processing::BridgeStats>,
+    params: Arc<audio::processing::AudioParams>,
+    in_rate: u32,
+    out_rate: u32,
+    out_channels: u16,
+    out_cap: usize,
+    needs_resample: bool,
+    input_id: String,
+    output_id: String,
+}
+
+impl DuplexSession {
+    fn open(
+        input_sel: Option<&str>,
+        output_sel: Option<&str>,
+        params: Arc<audio::processing::AudioParams>,
+        stats: Arc<audio::processing::BridgeStats>,
+    ) -> Result<Self, String> {
+        let in_dev = audio::devices::find_input_device(input_sel)?;
+        let out_dev = audio::devices::find_output_device(output_sel)?;
+
+        let input_id = dev_label(&in_dev, "<entrada>");
+        let output_id = dev_label(&out_dev, "<saída>");
+
+        let (in_cfg, in_fmt) =
+            audio::input::select_input_config(&in_dev, audio::processing::DEFAULT_SAMPLE_RATE)?;
+        let (out_cfg, out_fmt) =
+            audio::output::select_output_config(&out_dev, audio::processing::DEFAULT_SAMPLE_RATE)?;
+
+        let out_cap = audio::processing::bridge_capacity_samples(
+            out_cfg.sample_rate,
+            out_cfg.channels,
+            audio::processing::DEFAULT_BUFFER_MS,
+        );
+        let needs_resample = in_cfg.sample_rate != out_cfg.sample_rate;
+        let prod_slot = Arc::new(Mutex::new(None));
+        let cons_slot = Arc::new(Mutex::new(None));
+
+        stats.clear_input_error();
+        stats.clear_output_error();
+        stats.resampler_error.store(false, Ordering::Release);
+
+        let (prod, cons, worker) = if needs_resample {
+            let in_cap = audio::processing::bridge_capacity_samples(
+                in_cfg.sample_rate,
+                out_cfg.channels,
+                audio::processing::DEFAULT_BUFFER_MS,
+            );
+            let (prod_in, cons_in) = HeapRb::<f32>::new(in_cap).split();
+            let (prod_out, cons_out) = HeapRb::<f32>::new(out_cap).split();
+            let worker = audio::processing::ResamplerWorker::spawn(
+                in_cfg.sample_rate,
+                out_cfg.sample_rate,
+                out_cfg.channels,
+                cons_in,
+                prod_out,
+                out_cap,
+                stats.clone(),
+            )?;
+            (prod_in, cons_out, Some(worker))
+        } else {
+            let (prod, cons) = HeapRb::<f32>::new(out_cap).split();
+            (prod, cons, None)
+        };
+
+        let input_handle = audio::input::start_input(
+            &in_dev,
+            in_cfg,
+            in_fmt,
+            out_cfg.channels,
+            audio::processing::ReturnOnDrop::new(prod, Arc::clone(&prod_slot)),
+            params.clone(),
+            stats.clone(),
+        )?;
+        let output_handle = audio::output::start_output(
+            &out_dev,
+            out_cfg,
+            out_fmt,
+            audio::processing::ReturnOnDrop::new(cons, Arc::clone(&cons_slot)),
+            out_cap,
+            !needs_resample,
+            params.clone(),
+            stats.clone(),
+        )?;
+
+        info!(
+            "Entrada ativa: {} ({} Hz, {} ch, {}, ganho {:.2}x)",
+            input_id,
+            input_handle.config.sample_rate,
+            input_handle.config.channels,
+            input_handle.sample_format,
+            params.input_gain.get()
+        );
+        info!(
+            "Saída ativa:   {} ({} Hz, {} ch, {}, volume {:.2}x)",
+            output_id,
+            output_handle.config.sample_rate,
+            output_handle.config.channels,
+            output_handle.sample_format,
+            params.output_volume.get()
+        );
+        if needs_resample {
+            info!(
+                "Resampler rubato ativo: {} Hz -> {} Hz (cubic, drift adaptativo)",
+                in_cfg.sample_rate, out_cfg.sample_rate
+            );
+        } else {
+            info!(
+                "Mesma taxa ({} Hz): bypass direto com compensação suave de drift",
+                out_cfg.sample_rate
+            );
+        }
+
+        Ok(Self {
+            input_handle: Some(input_handle),
+            output_handle: Some(output_handle),
+            resampler_worker: worker,
+            prod_slot,
+            cons_slot,
+            stats,
+            params,
+            in_rate: in_cfg.sample_rate,
+            out_rate: out_cfg.sample_rate,
+            out_channels: out_cfg.channels,
+            out_cap,
+            needs_resample,
+            input_id,
+            output_id,
+        })
+    }
+
+    fn restart_input(&mut self, input_sel: Option<&str>) -> Result<bool, String> {
+        if let Some(h) = self.input_handle.take() {
+            let _ = h.stream.pause();
+            drop(h);
+        }
+        let in_dev = audio::devices::find_input_device(input_sel)?;
+        let (in_cfg, in_fmt) =
+            audio::input::select_input_config(&in_dev, audio::processing::DEFAULT_SAMPLE_RATE)?;
+        // Se a taxa de entrada mudou (ex.: headset BT HFP), sinaliza rebuild completo.
+        if in_cfg.sample_rate != self.in_rate {
+            return Ok(false);
+        }
+        let Some(prod) = take_slot_wait(&self.prod_slot, Duration::from_millis(500)) else {
+            return Ok(false);
+        };
+        let input_id = dev_label(&in_dev, "<entrada>");
+        self.stats.clear_input_error();
+        let h = audio::input::start_input(
+            &in_dev,
+            in_cfg,
+            in_fmt,
+            self.out_channels,
+            audio::processing::ReturnOnDrop::new(prod, Arc::clone(&self.prod_slot)),
+            self.params.clone(),
+            self.stats.clone(),
+        )?;
+        self.input_id = input_id;
+        info!(
+            "Entrada reiniciada: {} ({} Hz, {} ch, {})",
+            self.input_id, h.config.sample_rate, h.config.channels, h.sample_format
+        );
+        self.input_handle = Some(h);
+        Ok(true)
+    }
+
+    fn restart_output(&mut self, output_sel: Option<&str>) -> Result<bool, String> {
+        if let Some(h) = self.output_handle.take() {
+            let _ = h.stream.pause();
+            drop(h);
+        }
+        let out_dev = audio::devices::find_output_device(output_sel)?;
+        let (out_cfg, out_fmt) =
+            audio::output::select_output_config(&out_dev, audio::processing::DEFAULT_SAMPLE_RATE)?;
+        if out_cfg.sample_rate != self.out_rate || out_cfg.channels != self.out_channels {
+            return Ok(false);
+        }
+        let Some(cons) = take_slot_wait(&self.cons_slot, Duration::from_millis(500)) else {
+            return Ok(false);
+        };
+        let output_id = dev_label(&out_dev, "<saída>");
+        self.stats.clear_output_error();
+        let h = audio::output::start_output(
+            &out_dev,
+            out_cfg,
+            out_fmt,
+            audio::processing::ReturnOnDrop::new(cons, Arc::clone(&self.cons_slot)),
+            self.out_cap,
+            !self.needs_resample,
+            self.params.clone(),
+            self.stats.clone(),
+        )?;
+        self.output_id = output_id;
+        info!(
+            "Saída reiniciada: {} ({} Hz, {} ch, {})",
+            self.output_id, h.config.sample_rate, h.config.channels, h.sample_format
+        );
+        self.output_handle = Some(h);
+        Ok(true)
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(h) = self.input_handle.take() {
+            let _ = h.stream.pause();
+            drop(h);
+        }
+        if let Some(h) = self.output_handle.take() {
+            let _ = h.stream.pause();
+            drop(h);
+        }
+        if let Some(worker) = self.resampler_worker.as_mut() {
+            worker.stop();
+        }
+    }
+}
+
+impl Drop for DuplexSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn dev_label(dev: &cpal::Device, fallback: &str) -> String {
+    dev.id()
+        .map(|i| i.to_string())
+        .unwrap_or_else(|_| fallback.to_string())
+}
+
+fn follows_default(sel: Option<&str>) -> bool {
+    match sel.map(str::trim) {
+        None | Some("") => true,
+        Some(s) => s.eq_ignore_ascii_case("default"),
+    }
+}
+
+fn take_slot_wait<T>(slot: &Arc<Mutex<Option<T>>>, timeout: Duration) -> Option<T> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(mut guard) = slot.lock() {
+            if let Some(item) = guard.take() {
+                return Some(item);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn run_local_duplex(
     input_sel: Option<&str>,
     output_sel: Option<&str>,
@@ -99,142 +355,156 @@ fn run_local_duplex(
     output_volume: f32,
     duration_secs: Option<u64>,
 ) -> Result<(), String> {
-    let in_dev = audio::devices::find_input_device(input_sel)?;
-    let out_dev = audio::devices::find_output_device(output_sel)?;
-
-    let in_label = in_dev
-        .id()
-        .map(|i| i.to_string())
-        .unwrap_or_else(|_| "<entrada>".to_string());
-    let out_label = out_dev
-        .id()
-        .map(|i| i.to_string())
-        .unwrap_or_else(|_| "<saída>".to_string());
-
-    let (in_cfg, in_fmt) =
-        audio::input::select_input_config(&in_dev, audio::processing::DEFAULT_SAMPLE_RATE)?;
-    let (out_cfg, out_fmt) =
-        audio::output::select_output_config(&out_dev, audio::processing::DEFAULT_SAMPLE_RATE)?;
-
     let params = Arc::new(audio::processing::AudioParams::new(input_gain, output_volume));
-    let out_cap = audio::processing::bridge_capacity_samples(
-        out_cfg.sample_rate,
-        out_cfg.channels,
-        audio::processing::DEFAULT_BUFFER_MS,
-    );
     let stats = Arc::new(audio::processing::BridgeStats::default());
-    let needs_resample = in_cfg.sample_rate != out_cfg.sample_rate;
-
-    let (input_handle, output_handle, mut resampler_worker) = if needs_resample {
-        let in_cap = audio::processing::bridge_capacity_samples(
-            in_cfg.sample_rate,
-            out_cfg.channels,
-            audio::processing::DEFAULT_BUFFER_MS,
-        );
-        let (prod_in, cons_in) = HeapRb::<f32>::new(in_cap).split();
-        let (prod_out, cons_out) = HeapRb::<f32>::new(out_cap).split();
-
-        let worker = audio::processing::ResamplerWorker::spawn(
-            in_cfg.sample_rate,
-            out_cfg.sample_rate,
-            out_cfg.channels,
-            cons_in,
-            prod_out,
-            out_cap,
-            stats.clone(),
-        )?;
-        let inp = audio::input::start_input(
-            &in_dev,
-            in_cfg,
-            in_fmt,
-            out_cfg.channels,
-            prod_in,
-            params.clone(),
-            stats.clone(),
-        )?;
-        let out = audio::output::start_output(
-            &out_dev,
-            out_cfg,
-            out_fmt,
-            cons_out,
-            out_cap,
-            false,
-            params.clone(),
-            stats.clone(),
-        )?;
-        (inp, out, Some(worker))
-    } else {
-        let (prod, cons) = HeapRb::<f32>::new(out_cap).split();
-        let inp = audio::input::start_input(
-            &in_dev,
-            in_cfg,
-            in_fmt,
-            out_cfg.channels,
-            prod,
-            params.clone(),
-            stats.clone(),
-        )?;
-        let out = audio::output::start_output(
-            &out_dev,
-            out_cfg,
-            out_fmt,
-            cons,
-            out_cap,
-            true,
-            params.clone(),
-            stats.clone(),
-        )?;
-        (inp, out, None)
-    };
+    let mut session = Some(DuplexSession::open(
+        input_sel,
+        output_sel,
+        params.clone(),
+        stats.clone(),
+    )?);
 
     info!(
-        "Entrada ativa: {} ({} Hz, {} ch, {}, ganho {:.2}x)",
-        in_label,
-        input_handle.config.sample_rate,
-        input_handle.config.channels,
-        input_handle.sample_format,
-        params.input_gain.get()
-    );
-    info!(
-        "Saída ativa:   {} ({} Hz, {} ch, {}, volume {:.2}x)",
-        out_label,
-        output_handle.config.sample_rate,
-        output_handle.config.channels,
-        output_handle.sample_format,
-        params.output_volume.get()
-    );
-    if needs_resample {
-        info!(
-            "Resampler rubato ativo: {} Hz -> {} Hz (cubic, drift adaptativo)",
-            in_cfg.sample_rate, out_cfg.sample_rate
-        );
-    } else {
-        info!(
-            "Mesma taxa ({} Hz): bypass direto com compensação suave de drift",
-            out_cfg.sample_rate
-        );
-    }
-    info!(
-        "Full-duplex local iniciado (buffer {} ms). Pressione Ctrl+C para parar.",
+        "Full-duplex local iniciado (buffer {} ms, reconexão automática). Pressione Ctrl+C para parar.",
         audio::processing::DEFAULT_BUFFER_MS
     );
 
     let start = Instant::now();
     let mut last_report = Instant::now();
+    let mut last_default_check = Instant::now();
     let mut last_over = 0u64;
     let mut last_under = 0u64;
+    let mut in_backoff = audio::processing::Backoff::default();
+    let mut out_backoff = audio::processing::Backoff::default();
+    let mut full_backoff = audio::processing::Backoff::default();
+    let mut in_retry_at: Option<Instant> = None;
+    let mut out_retry_at: Option<Instant> = None;
+    let mut full_retry_at: Option<Instant> = None;
 
     loop {
-        if stats.stream_error.load(Ordering::Acquire) {
-            warn!("Encerrando após erro em stream de áudio (sem reconexão na Parte 4).");
-            break;
-        }
         if let Some(secs) = duration_secs {
             if start.elapsed() >= Duration::from_secs(secs) {
                 info!("Tempo limite de {}s atingido. Encerrando.", secs);
                 break;
             }
         }
+
+        let now = Instant::now();
+
+        // Se sessão caiu completamente ou resampler falhou, reconstrói tudo com backoff.
+        let resampler_failed = stats.resampler_error.load(Ordering::Acquire);
+        if session.is_none() || resampler_failed {
+            if resampler_failed {
+                if let Some(mut s) = session.take() {
+                    s.shutdown();
+                }
+                warn!("Erro no resampler; reconstruindo streams de áudio.");
+            }
+            if full_retry_at.is_none_or(|t| now >= t) {
+                match DuplexSession::open(input_sel, output_sel, params.clone(), stats.clone()) {
+                    Ok(s) => {
+                        session = Some(s);
+                        full_backoff.reset();
+                        in_backoff.reset();
+                        out_backoff.reset();
+                        full_retry_at = None;
+                        in_retry_at = None;
+                        out_retry_at = None;
+                    }
+                    Err(err) => {
+                        let delay = full_backoff.next_delay();
+                        warn!(
+                            "Falha ao reabrir sessão de áudio: {}. Nova tentativa em {} ms.",
+                            err,
+                            delay.as_millis()
+                        );
+                        full_retry_at = Some(now + delay);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+
+        let mut need_full_rebuild = false;
+        if let Some(s) = session.as_mut() {
+            // Checa troca de dispositivo padrão quando usuário não travou um ID fixo.
+            if last_default_check.elapsed() >= Duration::from_secs(1) {
+                if follows_default(input_sel) {
+                    if let Ok(dev) = audio::devices::find_input_device(None) {
+                        if dev_label(&dev, "<entrada>") != s.input_id {
+                            info!("Dispositivo padrão de entrada mudou; reiniciando entrada.");
+                            stats.input_error.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                if follows_default(output_sel) {
+                    if let Ok(dev) = audio::devices::find_output_device(None) {
+                        if dev_label(&dev, "<saída>") != s.output_id {
+                            info!("Dispositivo padrão de saída mudou; reiniciando saída.");
+                            stats.output_error.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                last_default_check = now;
+            }
+
+            if stats.input_error.load(Ordering::Acquire) && in_retry_at.is_none_or(|t| now >= t) {
+                match s.restart_input(input_sel) {
+                    Ok(true) => {
+                        in_backoff.reset();
+                        in_retry_at = None;
+                    }
+                    Ok(false) => {
+                        info!("Taxa/buffer de entrada alterados; reconstruindo sessão.");
+                        need_full_rebuild = true;
+                    }
+                    Err(err) => {
+                        let delay = in_backoff.next_delay();
+                        warn!(
+                            "Falha ao reiniciar entrada: {}. Nova tentativa em {} ms.",
+                            err,
+                            delay.as_millis()
+                        );
+                        in_retry_at = Some(now + delay);
+                    }
+                }
+            }
+
+            if !need_full_rebuild
+                && stats.output_error.load(Ordering::Acquire)
+                && out_retry_at.is_none_or(|t| now >= t)
+            {
+                match s.restart_output(output_sel) {
+                    Ok(true) => {
+                        out_backoff.reset();
+                        out_retry_at = None;
+                    }
+                    Ok(false) => {
+                        info!("Taxa/canais de saída alterados; reconstruindo sessão.");
+                        need_full_rebuild = true;
+                    }
+                    Err(err) => {
+                        let delay = out_backoff.next_delay();
+                        warn!(
+                            "Falha ao reiniciar saída: {}. Nova tentativa em {} ms.",
+                            err,
+                            delay.as_millis()
+                        );
+                        out_retry_at = Some(now + delay);
+                    }
+                }
+            }
+        }
+
+        if need_full_rebuild {
+            if let Some(mut s) = session.take() {
+                s.shutdown();
+            }
+            full_retry_at = Some(now);
+            continue;
+        }
+
         if last_report.elapsed() >= Duration::from_secs(2) {
             let (in_peak, in_rms) = stats.input_meter.take_snapshot();
             let (out_peak, out_rms) = stats.output_meter.take_snapshot();
@@ -257,19 +527,11 @@ fn run_local_duplex(
             last_under = under;
             last_report = Instant::now();
         }
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(100));
     }
 
-    let _ = input_handle.stream.pause();
-    let _ = output_handle.stream.pause();
-    if let Some(worker) = resampler_worker.as_mut() {
-        worker.stop();
-    }
-    drop(input_handle);
-    drop(output_handle);
-
-    if stats.stream_error.load(Ordering::Acquire) {
-        return Err("stream de áudio encerrado por erro".to_string());
+    if let Some(mut s) = session.take() {
+        s.shutdown();
     }
     Ok(())
 }

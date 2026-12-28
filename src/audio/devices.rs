@@ -245,15 +245,23 @@ fn find_device(direction: Direction, selector: Option<&str>) -> Result<Device, S
     let host = cpal::default_host();
     let trimmed = selector.map(str::trim).filter(|s| !s.is_empty());
 
-    if trimmed.is_none() || trimmed.is_some_and(|s| s.eq_ignore_ascii_case("default")) {
-        return match direction {
-            Direction::Input => host.default_input_device(),
-            Direction::Output => host.default_output_device(),
+    let query = match trimmed {
+        None => {
+            return match direction {
+                Direction::Input => host.default_input_device(),
+                Direction::Output => host.default_output_device(),
+            }
+            .ok_or_else(|| format!("nenhum dispositivo padrão de {} disponível", direction.label()));
         }
-        .ok_or_else(|| format!("nenhum dispositivo padrão de {} disponível", direction.label()));
-    }
-
-    let query = trimmed.unwrap();
+        Some(s) if s.eq_ignore_ascii_case("default") => {
+            return match direction {
+                Direction::Input => host.default_input_device(),
+                Direction::Output => host.default_output_device(),
+            }
+            .ok_or_else(|| format!("nenhum dispositivo padrão de {} disponível", direction.label()));
+        }
+        Some(s) => s,
+    };
     let query_lower = query.to_lowercase();
     let devices: Vec<Device> = match direction {
         Direction::Input => host

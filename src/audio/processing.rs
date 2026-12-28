@@ -1,16 +1,18 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
 
 use ringbuf::{
-    traits::{Consumer, Observer, Producer, Split},
-    HeapCons, HeapProd, HeapRb,
+    traits::{Consumer, Observer, Producer},
+    HeapCons, HeapProd,
 };
+#[cfg(test)]
+use ringbuf::{traits::Split, HeapRb};
 use rubato::{
     audioadapter_buffers::direct::InterleavedSlice, Adjustable, Async, FixedAsync, PolynomialDegree,
     Resampler,
@@ -115,11 +117,74 @@ pub fn linear_to_dbfs(val: f32) -> f32 {
     }
 }
 
+/// Devolve `T` (ex.: `HeapProd`/`HeapCons`) a um slot compartilhado ao cair fora de escopo,
+/// permitindo reiniciar apenas o stream afetado sem lock no callback de áudio.
+pub struct ReturnOnDrop<T> {
+    item: Option<T>,
+    slot: Arc<Mutex<Option<T>>>,
+}
+
+impl<T> ReturnOnDrop<T> {
+    pub fn new(item: T, slot: Arc<Mutex<Option<T>>>) -> Self {
+        Self {
+            item: Some(item),
+            slot,
+        }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        self.item.as_mut()
+    }
+}
+
+impl<T> Drop for ReturnOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(item) = self.item.take() {
+            if let Ok(mut guard) = self.slot.lock() {
+                *guard = Some(item);
+            }
+        }
+    }
+}
+
+/// Backoff exponencial simples para reconexão de streams (200 ms até 3 s).
+#[derive(Debug, Clone)]
+pub struct Backoff {
+    current_ms: u64,
+    min_ms: u64,
+    max_ms: u64,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self {
+            current_ms: 200,
+            min_ms: 200,
+            max_ms: 3_000,
+        }
+    }
+}
+
+impl Backoff {
+    pub fn next_delay(&mut self) -> Duration {
+        let d = Duration::from_millis(self.current_ms);
+        self.current_ms = (self.current_ms.saturating_mul(2)).min(self.max_ms);
+        d
+    }
+
+    pub fn reset(&mut self) {
+        self.current_ms = self.min_ms;
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct BridgeStats {
     pub overruns: AtomicU64,
     pub underruns: AtomicU64,
-    pub stream_error: AtomicBool,
+    pub input_error: AtomicBool,
+    pub output_error: AtomicBool,
+    pub resampler_error: AtomicBool,
     pub input_meter: LevelMeter,
     pub output_meter: LevelMeter,
     pub buffer_fill_permille: AtomicU32,
@@ -130,17 +195,27 @@ pub struct BridgeStats {
 
 impl BridgeStats {
     pub fn record_input_error(&self, err: &dyn std::fmt::Display) {
-        self.stream_error.store(true, Ordering::Release);
+        self.input_error.store(true, Ordering::Release);
         if !self.input_error_logged.swap(true, Ordering::Relaxed) {
             log::error!("Erro no stream de entrada: {}", err);
         }
     }
 
     pub fn record_output_error(&self, err: &dyn std::fmt::Display) {
-        self.stream_error.store(true, Ordering::Release);
+        self.output_error.store(true, Ordering::Release);
         if !self.output_error_logged.swap(true, Ordering::Relaxed) {
             log::error!("Erro no stream de saída: {}", err);
         }
+    }
+
+    pub fn clear_input_error(&self) {
+        self.input_error.store(false, Ordering::Release);
+        self.input_error_logged.store(false, Ordering::Relaxed);
+    }
+
+    pub fn clear_output_error(&self) {
+        self.output_error.store(false, Ordering::Release);
+        self.output_error_logged.store(false, Ordering::Relaxed);
     }
 }
 
@@ -396,7 +471,7 @@ impl ResamplerWorker {
                 let mut drift = DriftController::default();
 
                 while !stop_flag.load(Ordering::Acquire)
-                    && !stats.stream_error.load(Ordering::Acquire)
+                    && !stats.resampler_error.load(Ordering::Acquire)
                 {
                     let need_frames = resampler.input_frames_next();
                     let need_samples = need_frames * ch;
@@ -442,7 +517,7 @@ impl ResamplerWorker {
                         Ok((_, produced)) => produced,
                         Err(err) => {
                             log::error!("Erro no resampler rubato: {}", err);
-                            stats.stream_error.store(true, Ordering::Release);
+                            stats.resampler_error.store(true, Ordering::Release);
                             break;
                         }
                     };
@@ -594,7 +669,7 @@ mod tests {
             }
             worker.stop();
 
-            assert!(!stats.stream_error.load(Ordering::Acquire));
+            assert!(!stats.resampler_error.load(Ordering::Acquire));
             let got_frames = got.len() / ch as usize;
             assert!(
                 got_frames > expected_min,
@@ -602,5 +677,30 @@ mod tests {
             );
             assert!(got.iter().all(|s| s.is_finite()));
         }
+    }
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        let mut b = Backoff::default();
+        assert_eq!(b.next_delay(), Duration::from_millis(200));
+        assert_eq!(b.next_delay(), Duration::from_millis(400));
+        assert_eq!(b.next_delay(), Duration::from_millis(800));
+        assert_eq!(b.next_delay(), Duration::from_millis(1600));
+        assert_eq!(b.next_delay(), Duration::from_millis(3000));
+        assert_eq!(b.next_delay(), Duration::from_millis(3000));
+        b.reset();
+        assert_eq!(b.next_delay(), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn return_on_drop_restores_item_to_slot() {
+        let slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        {
+            let mut guard = ReturnOnDrop::new(42u32, Arc::clone(&slot));
+            if let Some(v) = guard.get_mut() {
+                *v = 99;
+            }
+        }
+        assert_eq!(*slot.lock().unwrap_or_else(|e| e.into_inner()), Some(99));
     }
 }
