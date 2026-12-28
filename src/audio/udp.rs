@@ -418,6 +418,17 @@ impl UdpTransport {
         })
     }
 
+    /// Endereço atual do par remoto (para onde vão áudio/heartbeat).
+    pub fn remote(&self) -> SocketAddr {
+        self.remote
+    }
+
+    /// Atualiza o par remoto (ex.: aprendido do primeiro pacote recebido
+    /// do celular, cuja porta de origem pode diferir da configurada).
+    pub fn set_remote(&mut self, addr: SocketAddr) {
+        self.remote = addr;
+    }
+
     /// Envia um quadro de áudio (5 ms, PCM s16le).
     pub fn send_audio(&mut self, stereo: bool, pcm: &[u8]) -> io::Result<()> {
         let pkt = Packet::audio(self.next_seq, self.next_timestamp, stereo, pcm);

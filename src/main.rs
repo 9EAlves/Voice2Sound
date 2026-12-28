@@ -49,6 +49,11 @@ struct Cli {
     #[arg(long)]
     udp_test: bool,
 
+    /// Modo receptor do microfone do celular (Parte 7): recebe UDP do app
+    /// Android e escreve o PCM no sink voice2sound-mic-sink.
+    #[arg(long)]
+    android_mic: bool,
+
     /// IP do par remoto no modo UDP (padrão: config.toml ou 127.0.0.1).
     #[arg(long)]
     remote_ip: Option<String>,
@@ -107,6 +112,35 @@ fn main() {
         let duration = cli.duration.unwrap_or(10);
         if let Err(err) = run_udp_test(remote_ip, remote_port, listen_port, duration) {
             error!("Falha no teste UDP: {}", err);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if cli.android_mic {
+        let remote_ip = cli
+            .remote_ip
+            .as_deref()
+            .unwrap_or(cfg.network.remote_ip.as_str());
+        let remote_port = cli.remote_port.unwrap_or(cfg.network.audio_out_port);
+        let listen_port = cli.listen_port.unwrap_or(cfg.network.audio_in_port);
+        // Saída padrão: rota PipeWire (alsa:pipewire), que leva o PCM ao
+        // sink padrão — configure-o como voice2sound-mic-sink (ver docs).
+        let out_sel = cli
+            .output
+            .as_deref()
+            .or(cfg.devices.output.as_deref())
+            .unwrap_or("alsa:pipewire");
+        let input_gain = cli.input_gain.unwrap_or(cfg.audio.input_gain);
+        if let Err(err) = run_android_mic(
+            remote_ip,
+            remote_port,
+            listen_port,
+            out_sel,
+            input_gain,
+            cli.duration,
+        ) {
+            error!("Falha no modo microfone do celular: {}", err);
             std::process::exit(1);
         }
         return;
@@ -386,10 +420,9 @@ fn run_udp_test(
     duration_secs: u64,
 ) -> Result<(), String> {
     use audio::udp::{
-        bytes_to_i16, i16_to_bytes, JitterBuffer, Packet, SessionState, UdpStats, UdpTransport,
+        bytes_to_i16, i16_to_bytes, JitterBuffer, SessionState, UdpStats, UdpTransport,
         FRAME_SAMPLES, PKT_AUDIO,
     };
-    use std::net::UdpSocket;
 
     let remote: std::net::SocketAddr = format!("{}:{}", remote_ip, remote_port)
         .parse()
@@ -403,35 +436,36 @@ fn run_udp_test(
         listen_port, remote, duration_secs
     );
 
-    // Thread de envio: um quadro de 5 ms a cada 5 ms + heartbeat.
-    let send_stats = Arc::clone(&stats);
-    let send_socket = UdpSocket::bind("127.0.0.1:0")
+    // Thread de envio: um quadro de 5 ms a cada 5 ms + heartbeat, usando
+    // o próprio UdpTransport (exercita send_audio/send_heartbeat_if_due).
+    let mut sender_transport = UdpTransport::bind(0, remote, Arc::clone(&stats))
         .map_err(|e| format!("falha ao abrir socket de envio: {}", e))?;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_tx = Arc::clone(&stop);
     let sender = thread::spawn(move || {
-        let mut seq: u16 = 0;
-        let mut ts: u32 = 0;
-        let mut last_hb = Instant::now() - Duration::from_secs(1);
+        let mut counter: u32 = 0;
+        // Falha de envio repetida (ex.: UDP bloqueado na VM) é logada 1x.
+        let mut send_err_logged = false;
         while !stop_tx.load(Ordering::Relaxed) {
             let samples: Vec<i16> = (0..FRAME_SAMPLES)
-                .map(|i| ((seq as i32 * 100 + i as i32) % 2000 - 1000) as i16)
+                .map(|i| ((counter as i32 * 100 + i as i32) % 2000 - 1000) as i16)
                 .collect();
-            let pkt = Packet::audio(seq, ts, false, &i16_to_bytes(&samples));
-            if send_socket.send_to(&pkt.encode(), remote).is_ok() {
-                send_stats.sent.fetch_add(1, Ordering::Relaxed);
-            }
-            seq = seq.wrapping_add(1);
-            ts = ts.wrapping_add(FRAME_SAMPLES as u32);
-            if last_hb.elapsed() >= Duration::from_secs(1) {
-                let hb = Packet::heartbeat(seq, ts);
-                if send_socket.send_to(&hb.encode(), remote).is_ok() {
-                    send_stats
-                        .heartbeats_sent
-                        .fetch_add(1, Ordering::Relaxed);
+            let pcm = i16_to_bytes(&samples);
+            if let Err(err) = sender_transport.send_audio(false, &pcm) {
+                if !send_err_logged {
+                    warn!("Falha ao enviar quadro UDP: {}", err);
+                    send_err_logged = true;
                 }
-                last_hb = Instant::now();
+            } else {
+                send_err_logged = false;
             }
+            if let Err(err) = sender_transport.send_heartbeat_if_due() {
+                if !send_err_logged {
+                    warn!("Falha ao enviar heartbeat UDP: {}", err);
+                    send_err_logged = true;
+                }
+            }
+            counter = counter.wrapping_add(1);
             thread::sleep(Duration::from_millis(5));
         }
     });
@@ -501,6 +535,264 @@ fn run_udp_test(
     stop.store(true, Ordering::Relaxed);
     let _ = sender.join();
     info!("Teste UDP encerrado. {}", stats.summary());
+    Ok(())
+}
+
+/// Parte 7 (M1): recebe o microfone do celular por UDP e escreve o PCM
+/// na saída de áudio do PC, para o Discord/Meet enxergar o microfone
+/// como "Voice2Sound-Mic".
+///
+/// Rota do áudio no Linux: o CPAL escreve na rota PipeWire
+/// (`alsa:pipewire`, o sink padrão do PipeWire). Antes de rodar, defina
+/// o sink padrão como o virtual:
+///
+/// ```text
+/// pactl set-default-sink voice2sound-mic-sink
+/// ```
+///
+/// A fonte `voice2sound-mic` (remap de `voice2sound-mic-sink.monitor`)
+/// é o que os apps veem como microfone. Restaure o sink padrão depois
+/// do teste, se quiser (`pactl set-default-sink <sink anterior>`).
+fn run_android_mic(
+    remote_ip: &str,
+    remote_port: u16,
+    listen_port: u16,
+    output_sel: &str,
+    input_gain: f32,
+    duration_secs: Option<u64>,
+) -> Result<(), String> {
+    use audio::processing::{
+        bridge_capacity_samples, push_frame_mapped, AudioParams, BridgeStats,
+        DEFAULT_BUFFER_MS, DEFAULT_SAMPLE_RATE,
+    };
+    use audio::udp::{
+        bytes_to_i16, JitterBuffer, SessionState, UdpStats, UdpTransport, FRAME_BYTES_MONO,
+        FRAME_BYTES_STEREO, PKT_AUDIO, SAMPLE_RATE,
+    };
+
+    let remote: std::net::SocketAddr = format!("{}:{}", remote_ip, remote_port)
+        .parse()
+        .map_err(|e| format!("endereço do celular inválido {}:{}: {}", remote_ip, remote_port, e))?;
+    let stats = Arc::new(UdpStats::default());
+    let mut transport = UdpTransport::bind(listen_port, remote, Arc::clone(&stats))
+        .map_err(|e| format!("falha ao abrir UDP na porta {}: {}", listen_port, e))?;
+    info!(
+        "Microfone do celular: escutando :{}, heartbeats para {} (celular). Rode o app Android apontando para este PC.",
+        listen_port, transport.remote()
+    );
+
+    // Saída CPAL para o sink virtual (via rota PipeWire).
+    let out_dev = audio::devices::find_output_device(Some(output_sel))?;
+    let (out_cfg, out_fmt) =
+        audio::output::select_output_config(&out_dev, SAMPLE_RATE)?;
+    if out_cfg.sample_rate != SAMPLE_RATE {
+        return Err(format!(
+            "saída '{}' não aceita {} Hz (escolhida {} Hz); o protótipo é fixo em 48 kHz",
+            output_sel, SAMPLE_RATE, out_cfg.sample_rate
+        ));
+    }
+    let out_channels = out_cfg.channels;
+    let out_cap = bridge_capacity_samples(
+        DEFAULT_SAMPLE_RATE,
+        out_channels,
+        DEFAULT_BUFFER_MS,
+    );
+    let params = Arc::new(AudioParams::new(input_gain, 1.0));
+    let bridge_stats = Arc::new(BridgeStats::default());
+    let (mut prod, cons) = HeapRb::<f32>::new(out_cap).split();
+    let cons_slot = Arc::new(Mutex::new(None));
+    let output_handle = audio::output::start_output(
+        &out_dev,
+        out_cfg,
+        out_fmt,
+        audio::processing::ReturnOnDrop::new(cons, Arc::clone(&cons_slot)),
+        out_cap,
+        true,
+        params.clone(),
+        bridge_stats.clone(),
+    )?;
+    info!(
+        "Saída ativa: {} ({} Hz, {} ch, {}, ganho do mic {:.2}x). Defina o sink padrão como voice2sound-mic-sink para o Discord ver Voice2Sound-Mic.",
+        dev_label(&out_dev, "<saída>"),
+        output_handle.config.sample_rate,
+        output_handle.config.channels,
+        output_handle.sample_format,
+        input_gain
+    );
+
+    let mut jb: Option<JitterBuffer> = None;
+    let mut jb_channels: u16 = 1;
+    let mut last_seq: Option<u16> = None;
+    let mut last_played_seq: Option<u16> = None;
+    let mut last_state = SessionState::Waiting;
+    let start = Instant::now();
+    let mut last_report = Instant::now();
+    let mut frames_played: u64 = 0;
+    let mut hb_err_logged = false;
+
+    loop {
+        if let Some(secs) = duration_secs {
+            if start.elapsed() >= Duration::from_secs(secs) {
+                info!("Tempo limite de {}s atingido. Encerrando.", secs);
+                break;
+            }
+        }
+
+        match transport.recv_packet() {
+            Ok(Some((pkt, from))) => {
+                // Aprende o endereço real do celular (porta de origem).
+                if transport.remote() != from {
+                    transport.set_remote(from);
+                    info!("Celular detectado em {}", from);
+                }
+                if pkt.kind == PKT_AUDIO {
+                    if let Some(prev) = last_seq {
+                        let gap = audio::udp::seq_diff(pkt.seq, prev);
+                        if gap > 1 {
+                            stats
+                                .lost
+                                .fetch_add((gap - 1) as u64, Ordering::Relaxed);
+                        } else if gap < 0 {
+                            stats.out_of_order.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    last_seq = Some(pkt.seq);
+                    let stereo = pkt.is_stereo();
+                    let in_channels: u16 = if stereo { 2 } else { 1 };
+                    let expected_len = if stereo {
+                        FRAME_BYTES_STEREO
+                    } else {
+                        FRAME_BYTES_MONO
+                    };
+                    if pkt.payload.len() != expected_len {
+                        warn!(
+                            "Pacote de áudio seq={} com {} bytes (esperado {}); descartado.",
+                            pkt.seq,
+                            pkt.payload.len(),
+                            expected_len
+                        );
+                        continue;
+                    }
+                    if jb.is_none() {
+                        jb = Some(JitterBuffer::new(in_channels));
+                        jb_channels = in_channels;
+                        info!(
+                            "Primeiro quadro do celular: seq={} {} ({} bytes).",
+                            pkt.seq,
+                            if stereo { "estéreo" } else { "mono" },
+                            pkt.payload.len()
+                        );
+                    }
+                    match bytes_to_i16(&pkt.payload) {
+                        Ok(samples) => {
+                            // VU do microfone (antes do ganho).
+                            let mut peak = 0.0f32;
+                            let mut sum_sq = 0.0f32;
+                            for &s in &samples {
+                                let v = (s as f32 / 32768.0).abs();
+                                if v > peak {
+                                    peak = v;
+                                }
+                                sum_sq += v * v;
+                            }
+                            if !samples.is_empty() {
+                                bridge_stats.input_meter.update(
+                                    peak,
+                                    (sum_sq / samples.len() as f32).sqrt(),
+                                );
+                            }
+                            if let Some(jb) = jb.as_mut() {
+                                match jb.push(pkt.seq, &samples) {
+                                    audio::udp::PushOutcome::Late => {
+                                        stats.dropped_late.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    audio::udp::PushOutcome::Duplicate => {}
+                                    audio::udp::PushOutcome::Accepted => {}
+                                }
+                            }
+                        }
+                        Err(err) => warn!("Payload PCM inválido: {}", err),
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warn!("Erro ao receber UDP: {}", err),
+        }
+
+        // Esvazia o jitter buffer para a saída (lê seq e samples do quadro).
+        if let Some(jb) = jb.as_mut() {
+            while let Some(frame) = jb.pop_frame() {
+                if let Some(prev) = last_played_seq {
+                    if audio::udp::seq_diff(frame.seq, prev) != 1 {
+                        debug!(
+                            "Sequência de reprodução: {} após {} (PLC={})",
+                            frame.seq, prev, frame.plc
+                        );
+                    }
+                }
+                last_played_seq = Some(frame.seq);
+                if frame.plc {
+                    stats.plc_frames.fetch_add(1, Ordering::Relaxed);
+                }
+                let gain = params.input_gain.get();
+                let frame_f32: Vec<f32> = frame
+                    .samples
+                    .iter()
+                    .map(|&s| (s as f32 / 32768.0 * gain).clamp(-1.0, 1.0))
+                    .collect();
+                let mut dropped = false;
+                let in_ch = jb_channels as usize;
+                for chunk in frame_f32.chunks_exact(in_ch) {
+                    if !push_frame_mapped(&mut prod, in_ch, out_channels as usize, chunk) {
+                        dropped = true;
+                    }
+                }
+                if dropped {
+                    bridge_stats.overruns.fetch_add(1, Ordering::Relaxed);
+                }
+                frames_played += 1;
+            }
+        }
+
+        // Heartbeat de volta para o celular (1/s, via UdpTransport).
+        // Falha repetida (ex.: UDP bloqueado) é logada 1x até recuperar.
+        if let Err(err) = transport.send_heartbeat_if_due() {
+            if !hb_err_logged {
+                warn!("Falha ao enviar heartbeat ao celular: {}", err);
+                hb_err_logged = true;
+            }
+        } else {
+            hb_err_logged = false;
+        }
+
+        let state = transport.session_state();
+        if state != last_state {
+            info!("Sessão UDP: {:?} -> {:?}", last_state, state);
+            last_state = state;
+        }
+        if last_report.elapsed() >= Duration::from_secs(2) {
+            let (in_peak, in_rms) = bridge_stats.input_meter.take_snapshot();
+            info!(
+                "Mic celular {} | quadros={} jitter alvo={} quadros buffer={} | VU in={:+.1}/{:+.1} dBFS | sessão={:?} ultimo_rx={:?}",
+                stats.summary(),
+                frames_played,
+                jb.as_ref().map(|j| j.target_frames()).unwrap_or(0),
+                jb.as_ref().map(|j| j.buffered_frames()).unwrap_or(0),
+                audio::processing::linear_to_dbfs(in_peak),
+                audio::processing::linear_to_dbfs(in_rms),
+                transport.session_state(),
+                transport.last_rx_ago()
+            );
+            last_report = Instant::now();
+        }
+    }
+
+    drop(output_handle);
+    info!(
+        "Microfone do celular encerrado. {} quadros reproduzidos. {}",
+        frames_played,
+        stats.summary()
+    );
     Ok(())
 }
 
