@@ -44,6 +44,22 @@ struct Cli {
     /// Encerra automaticamente após N segundos (útil para testes).
     #[arg(long)]
     duration: Option<u64>,
+
+    /// Modo de teste UDP: dois processos trocam pacotes e mostram contadores.
+    #[arg(long)]
+    udp_test: bool,
+
+    /// IP do par remoto no modo UDP (padrão: config.toml ou 127.0.0.1).
+    #[arg(long)]
+    remote_ip: Option<String>,
+
+    /// Porta do par remoto no modo UDP (padrão: config.toml ou 4051).
+    #[arg(long)]
+    remote_port: Option<u16>,
+
+    /// Porta local de escuta no modo UDP (padrão: config.toml ou 4052).
+    #[arg(long)]
+    listen_port: Option<u16>,
 }
 
 fn main() {
@@ -80,6 +96,21 @@ fn main() {
         }
     };
     debug!("Configuração efetiva: {:?}", cfg);
+
+    if cli.udp_test {
+        let remote_ip = cli
+            .remote_ip
+            .as_deref()
+            .unwrap_or(cfg.network.remote_ip.as_str());
+        let remote_port = cli.remote_port.unwrap_or(cfg.network.audio_out_port);
+        let listen_port = cli.listen_port.unwrap_or(cfg.network.audio_in_port);
+        let duration = cli.duration.unwrap_or(10);
+        if let Err(err) = run_udp_test(remote_ip, remote_port, listen_port, duration) {
+            error!("Falha no teste UDP: {}", err);
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let in_sel = cli.input.as_deref().or(cfg.devices.input.as_deref());
     let out_sel = cli.output.as_deref().or(cfg.devices.output.as_deref());
@@ -346,6 +377,131 @@ fn take_slot_wait<T>(slot: &Arc<Mutex<Option<T>>>, timeout: Duration) -> Option<
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn run_udp_test(
+    remote_ip: &str,
+    remote_port: u16,
+    listen_port: u16,
+    duration_secs: u64,
+) -> Result<(), String> {
+    use audio::udp::{
+        bytes_to_i16, i16_to_bytes, JitterBuffer, Packet, SessionState, UdpStats, UdpTransport,
+        FRAME_SAMPLES, PKT_AUDIO,
+    };
+    use std::net::UdpSocket;
+
+    let remote: std::net::SocketAddr = format!("{}:{}", remote_ip, remote_port)
+        .parse()
+        .map_err(|e| format!("endereço remoto inválido {}:{}: {}", remote_ip, remote_port, e))?;
+    let stats = Arc::new(UdpStats::default());
+    let mut transport = UdpTransport::bind(listen_port, remote, Arc::clone(&stats))
+        .map_err(|e| format!("falha ao abrir UDP na porta {}: {}", listen_port, e))?;
+
+    info!(
+        "Teste UDP: escutando :{}, enviando para {} ({}s). Rode o outro processo com as portas trocadas.",
+        listen_port, remote, duration_secs
+    );
+
+    // Thread de envio: um quadro de 5 ms a cada 5 ms + heartbeat.
+    let send_stats = Arc::clone(&stats);
+    let send_socket = UdpSocket::bind("127.0.0.1:0")
+        .map_err(|e| format!("falha ao abrir socket de envio: {}", e))?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_tx = Arc::clone(&stop);
+    let sender = thread::spawn(move || {
+        let mut seq: u16 = 0;
+        let mut ts: u32 = 0;
+        let mut last_hb = Instant::now() - Duration::from_secs(1);
+        while !stop_tx.load(Ordering::Relaxed) {
+            let samples: Vec<i16> = (0..FRAME_SAMPLES)
+                .map(|i| ((seq as i32 * 100 + i as i32) % 2000 - 1000) as i16)
+                .collect();
+            let pkt = Packet::audio(seq, ts, false, &i16_to_bytes(&samples));
+            if send_socket.send_to(&pkt.encode(), remote).is_ok() {
+                send_stats.sent.fetch_add(1, Ordering::Relaxed);
+            }
+            seq = seq.wrapping_add(1);
+            ts = ts.wrapping_add(FRAME_SAMPLES as u32);
+            if last_hb.elapsed() >= Duration::from_secs(1) {
+                let hb = Packet::heartbeat(seq, ts);
+                if send_socket.send_to(&hb.encode(), remote).is_ok() {
+                    send_stats
+                        .heartbeats_sent
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                last_hb = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let mut jb = JitterBuffer::new(1);
+    let mut last_seq: Option<u16> = None;
+    let start = Instant::now();
+    let mut last_report = Instant::now();
+    let mut last_state = SessionState::Waiting;
+
+    while start.elapsed() < Duration::from_secs(duration_secs) {
+        match transport.recv_packet() {
+            Ok(Some((pkt, _from))) => {
+                if pkt.kind == PKT_AUDIO {
+                    if let Some(prev) = last_seq {
+                        let gap = audio::udp::seq_diff(pkt.seq, prev);
+                        if gap > 1 {
+                            stats
+                                .lost
+                                .fetch_add((gap - 1) as u64, Ordering::Relaxed);
+                        } else if gap < 0 {
+                            stats.out_of_order.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    last_seq = Some(pkt.seq);
+                    match bytes_to_i16(&pkt.payload) {
+                        Ok(samples) => match jb.push(pkt.seq, &samples) {
+                            audio::udp::PushOutcome::Late => {
+                                stats.dropped_late.fetch_add(1, Ordering::Relaxed);
+                            }
+                            audio::udp::PushOutcome::Duplicate => {
+                                // Duplicado: descartado silenciosamente.
+                            }
+                            audio::udp::PushOutcome::Accepted => {}
+                        },
+                        Err(err) => warn!("Payload PCM inválido: {}", err),
+                    }
+                    while let Some(frame) = jb.pop_frame() {
+                        if frame.plc {
+                            stats.plc_frames.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warn!("Erro ao receber UDP: {}", err),
+        }
+        let state = transport.session_state();
+        if state != last_state {
+            info!("Sessão UDP: {:?} -> {:?}", last_state, state);
+            last_state = state;
+        }
+        if last_report.elapsed() >= Duration::from_secs(2) {
+            info!(
+                "UDP {} | jitter alvo={} quadros buffer={} descartes_atraso={} | sessão={:?} ultimo_rx={:?}",
+                stats.summary(),
+                jb.target_frames(),
+                jb.buffered_frames(),
+                jb.late_drops(),
+                transport.session_state(),
+                transport.last_rx_ago()
+            );
+            last_report = Instant::now();
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = sender.join();
+    info!("Teste UDP encerrado. {}", stats.summary());
+    Ok(())
 }
 
 fn run_local_duplex(
