@@ -81,7 +81,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateUi() {
         statusText.text = if (running) {
-            "Enviando microfone para ${hostInput.text}:${portInput.text}"
+            "Enviando microfone para ${hostInput.text}:${portInput.text} e recebendo áudio do PC na porta 4051"
         } else {
             "Parado. Informe o IP do PC e toque em Iniciar."
         }

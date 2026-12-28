@@ -12,7 +12,7 @@ use clap::Parser;
 use config::Config;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use log::{debug, error, info, warn};
-use ringbuf::{traits::Split, HeapCons, HeapProd, HeapRb};
+use ringbuf::{traits::{Observer, Split}, HeapCons, HeapProd, HeapRb};
 
 #[derive(Debug, Parser)]
 #[command(name = "voice2sound", version, about)]
@@ -53,6 +53,11 @@ struct Cli {
     /// Android e escreve o PCM no sink voice2sound-mic-sink.
     #[arg(long)]
     android_mic: bool,
+
+    /// Modo emissor de áudio do PC (Parte 8): captura o monitor de
+    /// voice2sound-speaker e envia UDP estéreo para o celular.
+    #[arg(long)]
+    pc_audio: bool,
 
     /// IP do par remoto no modo UDP (padrão: config.toml ou 127.0.0.1).
     #[arg(long)]
@@ -141,6 +146,38 @@ fn main() {
             cli.duration,
         ) {
             error!("Falha no modo microfone do celular: {}", err);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if cli.pc_audio {
+        let remote_ip = cli
+            .remote_ip
+            .as_deref()
+            .unwrap_or(cfg.network.remote_ip.as_str());
+        // PC envia para a porta de escuta do celular (audio_out_port = 4051)
+        // e escuta heartbeats na sua porta local (audio_in_port = 4052).
+        let remote_port = cli.remote_port.unwrap_or(cfg.network.audio_out_port);
+        let listen_port = cli.listen_port.unwrap_or(cfg.network.audio_in_port);
+        // Entrada padrão: o monitor de voice2sound-speaker. Se o CPAL não
+        // expuser o monitor por esse nome, use --input default depois de
+        // `pactl set-default-source voice2sound-speaker.monitor`.
+        let in_sel = cli
+            .input
+            .as_deref()
+            .or(cfg.devices.input.as_deref())
+            .unwrap_or("voice2sound-speaker");
+        let output_volume = cli.output_volume.unwrap_or(cfg.audio.output_volume);
+        if let Err(err) = run_pc_audio(
+            remote_ip,
+            remote_port,
+            listen_port,
+            in_sel,
+            output_volume,
+            cli.duration,
+        ) {
+            error!("Falha no modo áudio do PC: {}", err);
             std::process::exit(1);
         }
         return;
@@ -796,6 +833,255 @@ fn run_android_mic(
     Ok(())
 }
 
+/// Empacota um quadro estéreo de 5 ms (480 amostras f32) em 960 bytes
+/// PCM s16le, aplicando o volume e limitando a [-1, 1].
+fn pack_stereo_frame(frame: &[f32], volume: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(audio::udp::FRAME_BYTES_STEREO);
+    for &s in frame.iter().take(audio::udp::FRAME_SAMPLES * 2) {
+        let v = (s * volume).clamp(-1.0, 1.0);
+        out.extend_from_slice(&((v * 32767.0) as i16).to_le_bytes());
+    }
+    // Completa com silêncio se o quadro vier curto (não deve acontecer).
+    while out.len() < audio::udp::FRAME_BYTES_STEREO {
+        out.extend_from_slice(&0i16.to_le_bytes());
+    }
+    out
+}
+
+/// Parte 8 (M2): captura o áudio do PC no monitor de
+/// `voice2sound-speaker` e envia por UDP estéreo para o celular.
+///
+/// Rota do áudio no Linux: o monitor do sink virtual é uma fonte de
+/// captura do PipeWire. O CPAL a enxerga como dispositivo de entrada
+/// (ex.: "Monitor of Voice2Sound-Speaker"); antes de rodar, toque o
+/// áudio no sink virtual:
+///
+/// ```text
+/// pactl set-default-sink voice2sound-speaker
+/// # ou, por app, escolha Voice2Sound-Speaker como saída no app
+/// ```
+///
+/// Se o CPAL não listar o monitor por esse nome (`--list-devices`),
+/// alternativa: `pactl set-default-source voice2sound-speaker.monitor`
+/// e rode com `--input default`.
+///
+/// O celular escuta na porta 4051 (audio_out_port) e manda heartbeats
+/// para a porta 4052 deste PC (audio_in_port). Sem `--duration`, roda
+/// até Ctrl+C. Sem áudio tocando no PC, envia silêncio (o pipeline
+/// continua válido — o telefone recebe quadros e a sessão fica Alive).
+fn run_pc_audio(
+    remote_ip: &str,
+    remote_port: u16,
+    listen_port: u16,
+    input_sel: &str,
+    output_volume: f32,
+    duration_secs: Option<u64>,
+) -> Result<(), String> {
+    use audio::processing::{
+        bridge_capacity_samples, pop_frame, AudioParams, BridgeStats, DEFAULT_BUFFER_MS,
+        DEFAULT_SAMPLE_RATE,
+    };
+    use audio::udp::{
+        SessionState, UdpStats, UdpTransport, FRAME_SAMPLES, PKT_AUDIO, SAMPLE_RATE,
+    };
+
+    let remote: std::net::SocketAddr = format!("{}:{}", remote_ip, remote_port)
+        .parse()
+        .map_err(|e| format!("endereço do celular inválido {}:{}: {}", remote_ip, remote_port, e))?;
+    let stats = Arc::new(UdpStats::default());
+    let mut transport = UdpTransport::bind(listen_port, remote, Arc::clone(&stats))
+        .map_err(|e| format!("falha ao abrir UDP na porta {}: {}", listen_port, e))?;
+    // Timeout curto de leitura: o loop de envio não pode travar 100 ms
+    // esperando heartbeat (isso atrasaria ~20 quadros de 5 ms).
+    transport
+        .set_read_timeout(Duration::from_millis(5))
+        .map_err(|e| format!("falha ao ajustar timeout UDP: {}", e))?;
+    info!(
+        "Áudio do PC: capturando monitor de '{}', enviando estéreo para {} (celular escuta :{}). Rode o app Android apontando para este PC.",
+        input_sel, remote, remote_port
+    );
+
+    // Captura CPAL do monitor (entrada) com saída estéreo no ring buffer.
+    let in_dev = audio::devices::find_input_device(Some(input_sel)).map_err(|e| {
+        format!(
+            "{}. Dica: confira o monitor com `cargo run -- --list-devices` e `pactl list short sources | grep voice2sound`; alternativa: `pactl set-default-source voice2sound-speaker.monitor` e rode com `--input default`",
+            e
+        )
+    })?;
+    let (in_cfg, in_fmt) =
+        audio::input::select_input_config(&in_dev, SAMPLE_RATE)?;
+    if in_cfg.sample_rate != SAMPLE_RATE {
+        return Err(format!(
+            "entrada '{}' não aceita {} Hz (escolhida {} Hz); o protótipo é fixo em 48 kHz",
+            input_sel, SAMPLE_RATE, in_cfg.sample_rate
+        ));
+    }
+    let cap = bridge_capacity_samples(DEFAULT_SAMPLE_RATE, 2, DEFAULT_BUFFER_MS);
+    let params = Arc::new(AudioParams::new(1.0, output_volume));
+    let bridge_stats = Arc::new(BridgeStats::default());
+    let (prod, mut cons) = HeapRb::<f32>::new(cap).split();
+    let prod_slot = Arc::new(Mutex::new(None));
+    let input_handle = audio::input::start_input(
+        &in_dev,
+        in_cfg,
+        in_fmt,
+        2,
+        audio::processing::ReturnOnDrop::new(prod, Arc::clone(&prod_slot)),
+        params.clone(),
+        bridge_stats.clone(),
+    )?;
+    info!(
+        "Captura ativa: {} ({} Hz, {} ch, {}, volume {:.2}x). Toque áudio no sink voice2sound-speaker.",
+        dev_label(&in_dev, "<entrada>"),
+        input_handle.config.sample_rate,
+        input_handle.config.channels,
+        input_handle.sample_format,
+        output_volume
+    );
+
+    let mut last_state = SessionState::Waiting;
+    let start = Instant::now();
+    let mut last_report = Instant::now();
+    let mut frames_sent: u64 = 0;
+    let mut frames_dropped: u64 = 0;
+    let mut underruns: u64 = 0;
+    let mut hb_err_logged = false;
+    let mut send_err_logged = false;
+    let mut unexpected_audio_logged = false;
+    let mut frame_buf = [0.0f32; FRAME_SAMPLES * 2];
+
+    loop {
+        if let Some(secs) = duration_secs {
+            if start.elapsed() >= Duration::from_secs(secs) {
+                info!("Tempo limite de {}s atingido. Encerrando.", secs);
+                break;
+            }
+        }
+        if bridge_stats.input_error.load(Ordering::Acquire) {
+            return Err(
+                "stream de captura falhou (dispositivo desconectado ou erro de callback); rode novamente para reconectar"
+                    .to_string(),
+            );
+        }
+
+        // Recebe heartbeats do celular (timeout de 5 ms, não trava o envio).
+        match transport.recv_packet() {
+            Ok(Some((pkt, from))) => {
+                if transport.remote() != from {
+                    transport.set_remote(from);
+                    info!("Celular detectado em {}", from);
+                }
+                if pkt.kind == PKT_AUDIO && !unexpected_audio_logged {
+                    warn!("Pacote de áudio recebido no modo --pc-audio (esperado só heartbeat); ignorando.");
+                    unexpected_audio_logged = true;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warn!("Erro ao receber UDP: {}", err),
+        }
+
+        // Envia os quadros prontos (até 8 quadros tratados por iteração,
+        // ~40 ms no máximo). Se o buffer encher demais, descarta o quadro
+        // mais antigo para manter a latência limitada. O limite por
+        // iteração é essencial: sem ele, um backlog grande (ex.: envio
+        // UDP bloqueado) faria o laço girar descartando sem fim.
+        let mut sent_now = 0;
+        let mut handled = 0;
+        let mut saw_empty = false;
+        while handled < 8 {
+            if cons.occupied_len() > cap * 7 / 10 {
+                if pop_frame(&mut cons, 2, &mut frame_buf) {
+                    frames_dropped += 1;
+                }
+                handled += 1;
+                continue;
+            }
+            if !pop_frame(&mut cons, 2, &mut frame_buf) {
+                saw_empty = true;
+                break;
+            }
+            handled += 1;
+            // VU da captura (antes do volume).
+            let mut peak = 0.0f32;
+            let mut sum_sq = 0.0f32;
+            for &s in &frame_buf {
+                let a = s.abs();
+                if a > peak {
+                    peak = a;
+                }
+                sum_sq += s * s;
+            }
+            bridge_stats
+                .input_meter
+                .update(peak, (sum_sq / frame_buf.len() as f32).sqrt());
+            let pcm = pack_stereo_frame(&frame_buf, params.output_volume.get());
+            match transport.send_audio(true, &pcm) {
+                Ok(()) => {
+                    send_err_logged = false;
+                    frames_sent += 1;
+                    sent_now += 1;
+                }
+                Err(err) => {
+                    if !send_err_logged {
+                        warn!("Falha ao enviar quadro UDP: {}", err);
+                        send_err_logged = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if sent_now == 0 && saw_empty {
+            // Nada pronto para enviar: underrun de captura (silêncio no
+            // telefone, sem enviar quadro parcial). Falha de envio UDP
+            // não conta aqui — o quadro já foi consumido e o erro é
+            // logado 1x acima.
+            underruns += 1;
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Heartbeat de volta para o celular (1/s, via UdpTransport).
+        if let Err(err) = transport.send_heartbeat_if_due() {
+            if !hb_err_logged {
+                warn!("Falha ao enviar heartbeat ao celular: {}", err);
+                hb_err_logged = true;
+            }
+        } else {
+            hb_err_logged = false;
+        }
+
+        let state = transport.session_state();
+        if state != last_state {
+            info!("Sessão UDP: {:?} -> {:?}", last_state, state);
+            last_state = state;
+        }
+        if last_report.elapsed() >= Duration::from_secs(2) {
+            let (in_peak, in_rms) = bridge_stats.input_meter.take_snapshot();
+            info!(
+                "Áudio PC {} | quadros_enviados={} descartados={} underruns={} buf={:.0}% | VU cap={:+.1}/{:+.1} dBFS | sessão={:?} ultimo_rx={:?}",
+                stats.summary(),
+                frames_sent,
+                frames_dropped,
+                underruns,
+                cons.occupied_len() as f32 / cap as f32 * 100.0,
+                audio::processing::linear_to_dbfs(in_peak),
+                audio::processing::linear_to_dbfs(in_rms),
+                transport.session_state(),
+                transport.last_rx_ago()
+            );
+            last_report = Instant::now();
+        }
+    }
+
+    drop(input_handle);
+    info!(
+        "Áudio do PC encerrado. {} quadros enviados ({} descartados). {}",
+        frames_sent,
+        frames_dropped,
+        stats.summary()
+    );
+    Ok(())
+}
+
 fn run_local_duplex(
     input_sel: Option<&str>,
     output_sel: Option<&str>,
@@ -982,4 +1268,44 @@ fn run_local_duplex(
         s.shutdown();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audio::udp::{bytes_to_i16, FRAME_BYTES_STEREO, FRAME_SAMPLES};
+
+    #[test]
+    fn pack_stereo_frame_converts_and_clamps() {
+        // 5 ms estéreo: L=0.5, R=-0.5 intercalados.
+        let mut frame = Vec::with_capacity(FRAME_SAMPLES * 2);
+        for _ in 0..FRAME_SAMPLES {
+            frame.push(0.5f32);
+            frame.push(-0.5f32);
+        }
+        let pcm = pack_stereo_frame(&frame, 1.0);
+        assert_eq!(pcm.len(), FRAME_BYTES_STEREO);
+        let samples = bytes_to_i16(&pcm).expect("i16");
+        assert_eq!(samples.len(), FRAME_SAMPLES * 2);
+        assert_eq!(samples[0], (0.5 * 32767.0) as i16);
+        assert_eq!(samples[1], (-0.5 * 32767.0) as i16);
+        // Ganho 2x com clamp: 0.8 -> 1.0, não estoura o i16.
+        let loud = vec![0.8f32; FRAME_SAMPLES * 2];
+        let pcm2 = pack_stereo_frame(&loud, 2.0);
+        let s2 = bytes_to_i16(&pcm2).expect("i16");
+        assert!(s2.iter().all(|&v| v == 32767));
+        // Volume 0 = silêncio.
+        let pcm3 = pack_stereo_frame(&loud, 0.0);
+        assert!(bytes_to_i16(&pcm3).expect("i16").iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn pack_stereo_frame_pads_short_frame_with_silence() {
+        let pcm = pack_stereo_frame(&[0.25f32, -0.25f32], 1.0);
+        assert_eq!(pcm.len(), FRAME_BYTES_STEREO);
+        let samples = bytes_to_i16(&pcm).expect("i16");
+        assert_eq!(samples[0], (0.25 * 32767.0) as i16);
+        assert_eq!(samples[1], (-0.25 * 32767.0) as i16);
+        assert!(samples[2..].iter().all(|&v| v == 0));
+    }
 }

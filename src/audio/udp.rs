@@ -460,6 +460,12 @@ impl UdpTransport {
         Ok(true)
     }
 
+    /// Ajusta o timeout de leitura do socket (padrão: 100 ms no bind).
+    /// A Parte 8 usa 5 ms para não travar o loop de envio de áudio.
+    pub fn set_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.socket.set_read_timeout(Some(timeout))
+    }
+
     /// Recebe um pacote (bloqueia até o timeout do socket, ~100 ms).
     /// Retorna `Ok(None)` em timeout.
     pub fn recv_packet(&mut self) -> io::Result<Option<(Packet, SocketAddr)>> {
@@ -658,6 +664,22 @@ mod tests {
             }
             Err(e) => panic!("erro de rede inesperado: {}", e),
         }
+    }
+
+    #[test]
+    fn set_read_timeout_shortens_recv() {
+        let stats = Arc::new(UdpStats::default());
+        let mut t = UdpTransport::bind(0, "127.0.0.1:9".parse().expect("addr"), stats)
+            .expect("bind");
+        t.set_read_timeout(Duration::from_millis(5)).expect("timeout");
+        let start = Instant::now();
+        let got = t.recv_packet().expect("recv");
+        assert!(got.is_none());
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "recv com timeout de 5 ms demorou {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

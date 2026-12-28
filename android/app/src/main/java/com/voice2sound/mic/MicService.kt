@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
@@ -14,12 +16,16 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 
 /**
- * Serviço em primeiro plano que captura o microfone e envia por UDP.
+ * Serviço em primeiro plano que captura o microfone e envia por UDP
+ * (Parte 7) e reproduz o áudio do PC recebido por UDP (Parte 8).
  *
  * AudioRecord com fonte VOICE_COMMUNICATION (usa o AEC do hardware),
  * mono PCM s16le 48 kHz, quadros de 5 ms (240 amostras = 480 bytes).
- * O foreground service (tipo microphone) mantém a captura com a tela
- * apagada, dentro das regras de segundo plano do Android.
+ * AudioTrack com PERFORMANCE_MODE_LOW_LATENCY, uso VOICE_COMMUNICATION,
+ * estéreo PCM s16le 48 kHz, quadros de 5 ms (480 amostras = 960 bytes).
+ * O foreground service (tipos microphone + mediaPlayback) mantém
+ * captura e reprodução com a tela apagada, dentro das regras de
+ * segundo plano do Android.
  */
 class MicService : Service() {
 
@@ -34,6 +40,8 @@ class MicService : Service() {
     @Volatile
     private var running = false
     private var captureThread: Thread? = null
+    private var playbackThread: Thread? = null
+    private var audioReceiver: UdpAudioReceiver? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -49,15 +57,80 @@ class MicService : Service() {
         if (running) return START_STICKY
         running = true
         captureThread = Thread({ captureLoop(host, port) }, "v2s-mic-capture").also { it.start() }
+        // Parte 8: reprodução do áudio do PC (escuta na porta 4051, a
+        // audio_out_port do PC; heartbeats voltam para a porta do PC).
+        playbackThread = Thread({ playbackLoop(host, port) }, "v2s-pc-playback").also { it.start() }
         Log.i(TAG, "Captura iniciada -> $host:$port")
         return START_STICKY
     }
 
     override fun onDestroy() {
         running = false
+        audioReceiver?.stop()
         captureThread?.join(1000)
+        playbackThread?.join(1000)
         captureThread = null
+        playbackThread = null
         super.onDestroy()
+    }
+
+    /**
+     * Reprodução do áudio do PC (Parte 8): recebe os quadros UDP
+     * estéreo com o UdpAudioReceiver (jitter buffer + PLC) e escreve
+     * no AudioTrack em modo de baixa latência.
+     */
+    private fun playbackLoop(host: String, pcPort: Int) {
+        val minBuf = AudioTrack.getMinBufferSize(
+            UdpMicSender.SAMPLE_RATE,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuf <= 0) {
+            Log.e(TAG, "AudioTrack não suportado neste aparelho (minBuffer=$minBuf)")
+            return
+        }
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(UdpMicSender.SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build()
+            )
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .setBufferSizeInBytes(minBuf * 2)
+            .build()
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            Log.e(TAG, "AudioTrack não inicializou")
+            track.release()
+            return
+        }
+        val receiver = UdpAudioReceiver(4051, host, pcPort) { frame ->
+            val written = track.write(frame, 0, frame.size)
+            if (written < 0) Log.w(TAG, "AudioTrack.write retornou $written")
+        }.also { audioReceiver = it }
+        try {
+            track.play()
+            receiver.start()
+            Log.i(TAG, "Reprodução iniciada (escutando :4051, PC em $host:$pcPort)")
+            while (running) {
+                Thread.sleep(200)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Erro na reprodução: ${e.message}", e)
+        } finally {
+            receiver.stop()
+            runCatching { track.stop() }
+            track.release()
+            Log.i(TAG, "Reprodução encerrada")
+        }
     }
 
     private fun captureLoop(host: String, port: Int) {
@@ -128,17 +201,17 @@ class MicService : Service() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Microfone Voice2Sound",
+            "Microfone e áudio Voice2Sound",
             NotificationManager.IMPORTANCE_LOW
-        ).apply { description = "Enviando o microfone do celular para o PC" }
+        ).apply { description = "Enviando o microfone do celular para o PC e recebendo o áudio do PC" }
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
             .createNotificationChannel(channel)
     }
 
     private fun buildNotification(host: String, port: Int): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Voice2Sound — microfone ativo")
-            .setContentText("Enviando para $host:$port")
+            .setContentTitle("Voice2Sound — microfone + áudio ativos")
+            .setContentText("Mic para $host:$port, áudio do PC na porta 4051")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
