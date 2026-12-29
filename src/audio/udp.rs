@@ -537,6 +537,13 @@ pub struct UdpTransport {
     socket: UdpSocket,
     remote: SocketAddr,
     next_seq: u16,
+    /// Seq dos heartbeats (correção da Parte 9, fix 8): antes o
+    /// heartbeat usava o mesmo contador dos quadros de áudio — cada
+    /// heartbeat de 1 s consumia uma seq de áudio e o receptor do
+    /// outro lado via um buraco de 1 quadro por segundo, gerando PLC
+    /// periódico (um "blip" regular) e contando perda que não
+    /// existia. Áudio e heartbeat agora têm contadores próprios.
+    next_hb_seq: u16,
     next_timestamp: u32,
     last_rx: Option<Instant>,
     last_hb_tx: Instant,
@@ -556,6 +563,7 @@ impl UdpTransport {
             socket,
             remote,
             next_seq: 0,
+            next_hb_seq: 0,
             next_timestamp: 0,
             last_rx: None,
             last_hb_tx: Instant::now() - HEARTBEAT_INTERVAL,
@@ -595,9 +603,9 @@ impl UdpTransport {
         if self.last_hb_tx.elapsed() < HEARTBEAT_INTERVAL {
             return Ok(false);
         }
-        let pkt = Packet::heartbeat(self.next_seq, self.next_timestamp);
-        self.last_hb_seq = Some(self.next_seq);
-        self.next_seq = self.next_seq.wrapping_add(1);
+        let pkt = Packet::heartbeat(self.next_hb_seq, self.next_timestamp);
+        self.last_hb_seq = Some(self.next_hb_seq);
+        self.next_hb_seq = self.next_hb_seq.wrapping_add(1);
         let buf = pkt.encode();
         self.socket.send_to(&buf, self.remote)?;
         self.stats
@@ -894,6 +902,37 @@ mod tests {
         assert!(sent);
         // Imediato: ainda não deve enviar de novo.
         assert!(!t.send_heartbeat_if_due().expect("hb2"));
+    }
+
+    #[test]
+    fn heartbeat_seq_is_separate_from_audio_seq() {
+        // Correção da Parte 9, fix 8: o heartbeat não pode consumir
+        // seq de áudio — cada heartbeat roubava 1 quadro por segundo
+        // do receptor (PLC periódico + perda contada à toa). A seq
+        // anda antes do envio, então o teste vale mesmo com o UDP
+        // bloqueado nesta VM (o send falha, o contador já andou).
+        let stats = Arc::new(UdpStats::default());
+        let mut t = UdpTransport::bind(0, "127.0.0.1:9".parse().expect("addr"), stats)
+            .expect("bind");
+        let pcm = pcm_frame(0, 1);
+        for _ in 0..3 {
+            let _ = t.send_audio(false, &pcm);
+        }
+        assert_eq!(t.next_seq, 3, "3 quadros de áudio: seqs 0, 1, 2");
+        // Primeiro heartbeat: contador próprio, começando em 0 — a
+        // seq de áudio não mexe.
+        let _ = t.send_heartbeat_if_due();
+        assert_eq!(t.last_heartbeat_seq(), Some(0));
+        assert_eq!(t.next_seq, 3, "heartbeat não consumiu seq de áudio");
+        // Mais áudio segue sem buraco: próxima seq de áudio é 3.
+        let _ = t.send_audio(false, &pcm);
+        assert_eq!(t.next_seq, 4);
+        // Segundo heartbeat (intervalo vencido à força): seq 1 no
+        // contador próprio, áudio intacto.
+        t.last_hb_tx = Instant::now() - HEARTBEAT_INTERVAL - Duration::from_millis(1);
+        let _ = t.send_heartbeat_if_due();
+        assert_eq!(t.last_heartbeat_seq(), Some(1));
+        assert_eq!(t.next_seq, 4);
     }
 
     #[test]

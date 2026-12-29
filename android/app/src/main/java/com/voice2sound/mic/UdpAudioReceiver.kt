@@ -46,7 +46,7 @@ class UdpAudioReceiver(
         private const val FRAME_SAMPLES = 240 // 5 ms a 48 kHz
         private const val FRAME_BYTES_STEREO = FRAME_SAMPLES * 2 * 2 // 960
         private const val FLAG_STEREO: Byte = 0x01
-        private const val TARGET_FRAMES = 6 // ~30 ms
+        private const val TARGET_FRAMES = 8 // ~40 ms (fix 8: era 6, ~30 ms — no Wi-Fi com jitter o buffer curto vivia em PLC/ressincronização, e a música travava e chiava; 40 ms ainda cabe no orçamento de 100 ms por direção)
     }
 
     @Volatile

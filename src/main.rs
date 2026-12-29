@@ -1563,6 +1563,13 @@ fn run_full_duplex(
     let mut last_report = Instant::now();
     let mut mic_frames_rx: u64 = 0;
     let mut mic_frames_played: u64 = 0;
+    // Fix 8: contador PRÓPRIO do caminho do mic. O
+    // bridge_stats.overruns é compartilhado com o callback de
+    // captura do PC — no teste de fumaça ele marcava 21989 com
+    // zero quadros de mic recebidos, e no s-mint confundiria o
+    // diagnóstico ("a voz some" vs "a captura do PC encheu o
+    // ring"). Este aqui só conta quadro do mic descartado.
+    let mut mic_output_overruns: u64 = 0;
     let mut pc_frames_sent: u64 = 0;
     let mut pc_frames_dropped: u64 = 0;
     let mut pc_underruns: u64 = 0;
@@ -1811,7 +1818,7 @@ fn run_full_duplex(
                     }
                 }
                 if dropped {
-                    bridge_stats.overruns.fetch_add(1, Ordering::Relaxed);
+                    mic_output_overruns += 1;
                 }
                 mic_frames_played += 1;
             }
@@ -1934,7 +1941,7 @@ fn run_full_duplex(
                 .map(|v| format!("{:.0}%", v))
                 .unwrap_or_else(|| "-".to_string());
             info!(
-                "Full-duplex mic rx={} quadros={} plc={} VU mic={:+.1}/{:+.1} dBFS | pc tx={} descartados={} underruns={} VU cap={:+.1}/{:+.1} dBFS | rtt={}ms (ida~{}ms) | cpu={} | drift mic={:+}ppm pc={:+}ppm | monitor={} | sessão={:?} reconexões={}",
+                "Full-duplex mic rx={} quadros={} plc={} VU mic={:+.1}/{:+.1} dBFS | pc tx={} descartados={} underruns={} VU cap={:+.1}/{:+.1} dBFS | rtt={}ms (ida~{}ms) | cpu={} | drift mic={:+}ppm pc={:+}ppm | monitor={} | sessão={:?} reconexões={} | mic jb={} und_saída={} over={}",
                 mic_frames_rx,
                 mic_frames_played,
                 stats.plc_frames.load(Ordering::Relaxed),
@@ -1952,7 +1959,16 @@ fn run_full_duplex(
                 send_drift_ppm,
                 if monitor_mic { "on" } else { "off" },
                 transport.session_state(),
-                reconnects
+                reconnects,
+                // Correção da Parte 9, fix 8 — saúde do caminho do
+                // microfone, que não aparecia no log: profundidade do
+                // jitter buffer do mic, underruns do callback de
+                // saída (fome real na hora de tocar o mic) e overruns
+                // (quadros do mic descartados porque o ring de saída
+                // estava cheio). Se a voz some, é aqui que aparece.
+                mic_jb.as_ref().map(|jb| jb.buffered_frames()).unwrap_or(0),
+                bridge_stats.underruns.load(Ordering::Relaxed),
+                mic_output_overruns,
             );
             last_report = Instant::now();
         }

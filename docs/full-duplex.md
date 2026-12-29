@@ -2,7 +2,7 @@
 
 Alvo de teste: **Samsung Galaxy M23 5G (SM-M236B/DS), Android 14, One UI 6.1**.
 PC: Linux Mint 22.3, PipeWire 1.0.5, dispositivos virtuais da Parte 1 já criados.
-App versão **0.9.6** (a tela principal mostra "Versão 0.9.6").
+App versão **0.9.7** (a tela principal mostra "Versão 0.9.7").
 
 ## O que a Parte 9 faz
 
@@ -416,6 +416,49 @@ log do celular (`adb logcat -s Voice2SoundMic`), confira
 "Reprodução roteada para: Bluetooth (A2DP)" e "captura: rms=..."
 se mexendo quando você fala. Se aparecer "microfone pausado",
 a reprodução caiu para o alto-falante: conecte o fone de novo.
+
+## Correção pós-teste da Parte 9 (0.9.7): microfone não captava a voz em nenhum modo, e a música chiava/travava
+
+Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.6: nos 4
+modos (automático, fone, música e alto-falante), sem música, o
+microfone não reproduzia nada; com a música ligada, o microfone
+recebia ela (audível nas gravações). A voz não chegava em nenhum
+modo, e a música chegava em todos. A música ainda tinha chiados
+leves parecidos com handshake de modem discado e travamentos.
+
+- **A trava do microfone do fix 7 podia ficar errada.** Ela só
+  era avaliada quando a rota mudava, e o valor da rota
+  sobrevivia à recriação do track — a trava podia ficar ligada
+  sem motivo (microfone mudo) ou desligada com a reprodução no
+  alto-falante. Agora ela é avaliada a cada 200 ms, só trava
+  com a rota confirmada fora do fone (2 leituras seguidas) E
+  reprodução audível — com a música pausada, a voz passa — e é
+  reavaliada do zero a cada track novo.
+- **O nível da reprodução ficava congelado.** Ele só era
+  atualizado quando chegava quadro; se a música parasse, o
+  nível ficava alto para sempre e o ducking do microfone (e a
+  trava) ficavam errados. Agora ele decai a cada 200 ms.
+- **O microfone embutido agora é forçado sempre que não há fone
+  em uso** (alto-falante e automático sem fone, além do modo de
+  música): sem isso, a fonte VOICE_COMMUNICATION podia cair num
+  microfone que não é o do celular e a voz nunca chegava.
+- **Diagnóstico ao vivo na tela do app:** uma linha "Mic: RMS
+  ... · rota: ... · travado: ... · modo: ..." mostra 1x por
+  segundo se o microfone está captando — RMS ~0 falando = a
+  captura está morta; RMS alto sem falar = vazamento.
+- **Heartbeat com seq própria (PC e celular):** o heartbeat não
+  consome mais seq de áudio — sumiu 1 PLC por segundo nos dois
+  sentidos. O log do PC agora mostra também a saúde do caminho
+  do mic (`mic jb=... und_saída=... over=...`).
+- **Música suavizada:** jitter do receiver de 30 ms para 40 ms,
+  buffer do AudioTrack dobrado e retentativa de escrita parcial
+  — somem os cortes que viravam travamento e chiado.
+
+O que conferir no teste: na tela do app, a linha "Mic: RMS ..."
+tem que subir quando você fala e ficar perto de zero em
+silêncio; grave o `voice2sound-mic` com a música pausada — tem
+que sair a voz; com música tocando, a voz tem que chegar sem a
+música dominar, e a música não pode chiar nem travar.
 
 ## 1. Preparar o PC (s-mint)
 

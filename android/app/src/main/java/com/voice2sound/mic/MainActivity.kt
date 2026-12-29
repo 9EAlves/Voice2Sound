@@ -62,6 +62,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var portInput: EditText
     private lateinit var statusText: TextView
     private lateinit var outputText: TextView
+    private lateinit var micDiagText: TextView
     private lateinit var outputSpinner: Spinner
     private lateinit var monitorSwitch: Switch
     private var running = false
@@ -74,6 +75,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Diagnóstico ao vivo do microfone (Parte 9, fix 8): RMS,
+     * rota, trava e modo, 1x por segundo — dá para ver na tela se
+     * o microfone está captando, sem logcat. RMS ~0 falando = a
+     * captura está morta; RMS alto sem falar = vazamento. */
+    private val micDiagReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            intent ?: return
+            val rms = intent.getFloatExtra(MicService.EXTRA_DIAG_RMS, 0f)
+            val route = intent.getStringExtra(MicService.EXTRA_DIAG_ROUTE) ?: "?"
+            val gated = intent.getBooleanExtra(MicService.EXTRA_DIAG_GATED, false)
+            val mode = intent.getStringExtra(MicService.EXTRA_DIAG_MODE) ?: "?"
+            micDiagText.text =
+                "Mic: RMS %.4f · rota: %s · travado: %s · modo: %s".format(
+                    rms, route, if (gated) "sim" else "não", mode
+                )
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -82,6 +101,7 @@ class MainActivity : AppCompatActivity() {
         portInput = findViewById(R.id.input_port)
         statusText = findViewById(R.id.text_status)
         outputText = findViewById(R.id.text_output)
+        micDiagText = findViewById(R.id.text_mic_diag)
         outputSpinner = findViewById(R.id.spinner_output)
         // Versão visível na tela principal (a partir da Parte 8):
         // o usuário confere na hora se o APK instalado é o novo.
@@ -145,8 +165,14 @@ class MainActivity : AppCompatActivity() {
                 IntentFilter(MicService.ACTION_OUTPUT_CHANGED),
                 Context.RECEIVER_NOT_EXPORTED
             )
+            registerReceiver(
+                micDiagReceiver,
+                IntentFilter(MicService.ACTION_MIC_DIAG),
+                Context.RECEIVER_NOT_EXPORTED
+            )
         } else {
             registerReceiver(outputReceiver, IntentFilter(MicService.ACTION_OUTPUT_CHANGED))
+            registerReceiver(micDiagReceiver, IntentFilter(MicService.ACTION_MIC_DIAG))
         }
         updateOutputText()
     }
@@ -154,6 +180,7 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         runCatching { unregisterReceiver(outputReceiver) }
+        runCatching { unregisterReceiver(micDiagReceiver) }
     }
 
     /** Nome da versão do APK (versionName do build.gradle), para
