@@ -65,14 +65,6 @@ struct Cli {
     #[arg(long)]
     full_duplex: bool,
 
-    /// Monitoramento do microfone (correção da Parte 9, fix 5):
-    /// mistura o áudio do microfone do celular no áudio do PC
-    /// enviado ao celular, para ouvir a própria voz e testar a
-    /// qualidade dela. Desligado por padrão: sem ele, a voz nunca
-    /// aparece no áudio do celular.
-    #[arg(long)]
-    monitor_mic: bool,
-
     /// IP do par remoto no modo UDP (padrão: config.toml ou 127.0.0.1).
     #[arg(long)]
     remote_ip: Option<String>,
@@ -224,7 +216,6 @@ fn main() {
             out_sel,
             input_gain,
             output_volume,
-            cli.monitor_mic,
             cli.duration,
         ) {
             error!("Falha no modo full-duplex: {}", err);
@@ -629,18 +620,17 @@ fn run_udp_test(
 /// na saída de áudio do PC, para o Discord/Meet enxergar o microfone
 /// como "Voice2Sound-Mic".
 ///
-/// Rota do áudio no Linux (correção da Parte 9, fix 5): o CPAL
-/// escreve na rota PipeWire (`alsa:pipewire`), mas o app move o seu
-/// próprio sink-input para o `voice2sound-mic-sink` com `pactl`
-/// (ver `src/audio/routing.rs`) — não depende mais do sink padrão.
-/// Se o `pactl` não estiver disponível, caia no manual:
+/// Rota do áudio no Linux: o CPAL escreve na rota PipeWire
+/// (`alsa:pipewire`, o sink padrão do PipeWire). Antes de rodar, defina
+/// o sink padrão como o virtual:
 ///
 /// ```text
 /// pactl set-default-sink voice2sound-mic-sink
 /// ```
 ///
 /// A fonte `voice2sound-mic` (remap de `voice2sound-mic-sink.monitor`)
-/// é o que os apps veem como microfone.
+/// é o que os apps veem como microfone. Restaure o sink padrão depois
+/// do teste, se quiser (`pactl set-default-sink <sink anterior>`).
 fn run_android_mic(
     remote_ip: &str,
     remote_port: u16,
@@ -700,20 +690,13 @@ fn run_android_mic(
         bridge_stats.clone(),
     )?;
     info!(
-        "Saída ativa: {} ({} Hz, {} ch, {}, ganho do mic {:.2}x). O roteamento explícito (correção da Parte 9, fix 5) move a saída deste processo para o voice2sound-mic-sink, sem depender do sink padrão.",
+        "Saída ativa: {} ({} Hz, {} ch, {}, ganho do mic {:.2}x). Defina o sink padrão como voice2sound-mic-sink para o Discord ver Voice2Sound-Mic.",
         dev_label(&out_dev, "<saída>"),
         output_handle.config.sample_rate,
         output_handle.config.channels,
         output_handle.sample_format,
         input_gain
     );
-
-    // Correção da Parte 9, fix 5: garante que a saída deste
-    // processo vá para o voice2sound-mic-sink (ver routing.rs).
-    // Fix 9: espera o stream aparecer e ser movido antes do
-    // primeiro quadro de áudio.
-    let mut router = audio::routing::Router::new();
-    router.ensure_before_first_frame(true, false, Duration::from_millis(2000));
 
     let mut jb: Option<JitterBuffer> = None;
     let mut jb_channels: u16 = 1;
@@ -866,8 +849,6 @@ fn run_android_mic(
             last_state = state;
         }
         if last_report.elapsed() >= Duration::from_secs(2) {
-            // Roteamento explícito (correção da Parte 9, fix 5).
-            router.ensure(true, false);
             let (in_peak, in_rms) = bridge_stats.input_meter.take_snapshot();
             info!(
                 "Mic celular {} | quadros={} jitter alvo={} quadros buffer={} | VU in={:+.1}/{:+.1} dBFS | sessão={:?} ultimo_rx={:?}",
@@ -933,32 +914,14 @@ fn pop_full_stereo_frame(
 /// houvesse fome real de áudio. Este contador só conta fome real:
 /// no máximo 1 underrun a cada 5 ms de captura vazia.
 #[derive(Default)]
-/// Contador de underruns do envio (PC -> celular).
-///
-/// Correção da Parte 9, fix 6: a versão anterior zerava a cadência
-/// a cada quadro enviado, então a primeira sondagem vazia do loop
-/// (ainda dentro do intervalo do próximo quadro de 5 ms, porque o
-/// loop gira mais rápido que a captura) contava como underrun —
-/// ~1 por quadro enviado no s-mint, mesmo com o áudio fluindo
-/// normal. Agora só conta quando passou um período inteiro de
-/// quadro sem nada para enviar: um quadro estava vencido e não
-/// chegou. Antes do primeiro quadro enviado, não conta (ainda está
-/// esperando a captura começar).
 struct UnderrunCounter {
     last_counted: Option<Instant>,
-    last_sent: Option<Instant>,
 }
 
 impl UnderrunCounter {
     /// Chamado quando uma iteração não encontrou quadro para enviar.
     /// Devolve `true` se isso conta como um underrun de verdade.
     fn note_empty(&mut self, now: Instant) -> bool {
-        let Some(sent) = self.last_sent else {
-            return false;
-        };
-        if now.duration_since(sent) < Duration::from_millis(10) {
-            return false;
-        }
         if self
             .last_counted
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(5))
@@ -969,10 +932,10 @@ impl UnderrunCounter {
         true
     }
 
-    /// Chamado quando um quadro foi enviado: anota o instante, para
-    /// a próxima fome só contar se um quadro inteiro vencer.
-    fn note_sent(&mut self, now: Instant) {
-        self.last_sent = Some(now);
+    /// Chamado quando um quadro foi enviado: zera a cadência, para a
+    /// próxima fome contar de novo a partir do zero.
+    fn note_sent(&mut self) {
+        self.last_counted = None;
     }
 }
 
@@ -989,19 +952,6 @@ fn pack_stereo_frame(frame: &[f32], volume: f32) -> Vec<u8> {
         out.extend_from_slice(&0i16.to_le_bytes());
     }
     out
-}
-
-/// Monitoramento do microfone (correção da Parte 9, fix 5):
-/// mistura o último quadro do microfone (estéreo, 5 ms) no quadro
-/// de áudio do PC que vai para o celular, com o ganho dado (0.5 =
-/// metade do volume), limitando a [-1, 1] para não clipar. Só é
-/// chamado quando o `--monitor-mic` está ligado; sem ele, o quadro
-/// do PC segue puro e a voz nunca volta no áudio do celular.
-/// Função pura, testável.
-fn mix_monitor_frame(frame: &mut [f32], mic: &[f32], gain: f32) {
-    for (out, &m) in frame.iter_mut().zip(mic.iter()) {
-        *out = (*out + m * gain).clamp(-1.0, 1.0);
-    }
 }
 
 /// Parte 8 (M2): captura o áudio do PC no monitor de
@@ -1085,20 +1035,13 @@ fn run_pc_audio(
         bridge_stats.clone(),
     )?;
     info!(
-        "Captura ativa: {} ({} Hz, {} ch, {}, volume {:.2}x). Toque áudio no sink voice2sound-speaker. O roteamento explícito (correção da Parte 9, fix 5) move a captura deste processo para o monitor do voice2sound-speaker, sem depender da fonte padrão.",
+        "Captura ativa: {} ({} Hz, {} ch, {}, volume {:.2}x). Toque áudio no sink voice2sound-speaker.",
         dev_label(&in_dev, "<entrada>"),
         input_handle.config.sample_rate,
         input_handle.config.channels,
         input_handle.sample_format,
         output_volume
     );
-
-    // Correção da Parte 9, fix 5: garante que a captura deste
-    // processo venha do voice2sound-speaker.monitor (ver routing.rs).
-    // Fix 9: espera o stream aparecer e ser movido antes do
-    // primeiro quadro de áudio.
-    let mut router = audio::routing::Router::new();
-    router.ensure_before_first_frame(false, true, Duration::from_millis(2000));
 
     let mut last_state = SessionState::Waiting;
     let start = Instant::now();
@@ -1231,8 +1174,6 @@ fn run_pc_audio(
             last_state = state;
         }
         if last_report.elapsed() >= Duration::from_secs(2) {
-            // Roteamento explícito (correção da Parte 9, fix 5).
-            router.ensure(false, true);
             let (in_peak, in_rms) = bridge_stats.input_meter.take_snapshot();
             info!(
                 "Áudio PC {} | quadros_enviados={} descartados={} underruns={} buf={:.0}% | VU cap={:+.1}/{:+.1} dBFS | sessão={:?} ultimo_rx={:?}",
@@ -1415,7 +1356,7 @@ fn open_udp_playback(
         stats,
     )?;
     info!(
-        "Saída ativa: {} ({} Hz, {} ch, {}). O roteamento explícito move a saída deste processo para o voice2sound-mic-sink (o Discord lê a fonte voice2sound-mic).",
+        "Saída ativa: {} ({} Hz, {} ch, {}). Defina o sink padrão como voice2sound-mic-sink para o Discord ver Voice2Sound-Mic.",
         dev_label(&out_dev, "<saída>"),
         handle.config.sample_rate,
         handle.config.channels,
@@ -1461,7 +1402,6 @@ fn run_full_duplex(
     output_sel: &str,
     input_gain: f32,
     output_volume: f32,
-    monitor_mic: bool,
     duration_secs: Option<u64>,
 ) -> Result<(), String> {
     use audio::processing::{
@@ -1514,22 +1454,6 @@ fn run_full_duplex(
         );
     }
 
-    // Correção da Parte 9, fix 5 — roteamento explícito: o microfone
-    // do celular tem que ir para o voice2sound-mic-sink e a captura
-    // tem que vir do voice2sound-speaker.monitor, sem depender do
-    // sink/fonte padrão (se o padrão for o speaker, a voz volta no
-    // áudio do celular). O Router move só os streams deste processo
-    // e é chamado de novo a cada relatório, para cobrir streams
-    // recriados após falha. Fix 9: espera os streams aparecerem e
-    // serem movidos antes do primeiro quadro de áudio.
-    let mut router = audio::routing::Router::new();
-    router.ensure_before_first_frame(true, true, Duration::from_millis(2000));
-    if monitor_mic {
-        info!("Monitoramento do microfone ATIVO (--monitor-mic): sua voz será misturada no áudio enviado ao celular, para testar a qualidade dela.");
-    } else {
-        info!("Monitoramento do microfone desligado (padrão): sua voz NÃO volta no áudio do celular. Para ouvir sua voz, rode com --monitor-mic.");
-    }
-
     let phone_listen_port = remote_port;
     let mut mic_jb: Option<JitterBuffer> = None;
     let mut jb_channels: u16 = 1;
@@ -1538,27 +1462,8 @@ fn run_full_duplex(
     let mut last_state = SessionState::Waiting;
     let mut was_down = false;
     let mut reconnects: u64 = 0;
-    // Correção da Parte 9, fix 6: avisar quando o eco de heartbeat
-    // para de chegar (RTT sem medição) e quando ele volta.
-    let mut rtt_stale_warned = false;
     let mut rtt = RttEstimator::new();
     let mut cpu_meter = CpuMeter::new();
-    // Correção da Parte 9, fix 7: medidores VU próprios por
-    // direção. O `bridge_stats` é compartilhado com os callbacks
-    // CPAL — o callback da captura alimenta `input_meter` com a
-    // música do PC e o callback da reprodução alimenta
-    // `output_meter` com o microfone — então, no full-duplex, o
-    // "VU mic" do log misturava a música do PC e andava junto
-    // com o "VU cap", parecendo que a saída do microfone tocava
-    // o áudio capturado (a música) em vez dos quadros do
-    // celular. A fiação dos buffers está certa (o microfone toca
-    // só o jitter buffer do celular, a captura só vai para o
-    // envio UDP); o que estava cruzado era o medidor. Estes dois
-    // medidores só são alimentados aqui no loop: o do mic só com
-    // os quadros recebidos do celular, o da captura só com os
-    // quadros enviados ao celular.
-    let mic_meter = audio::processing::LevelMeter::default();
-    let cap_meter = audio::processing::LevelMeter::default();
     // Drift do lado de envio (PC -> celular): ocupação do ring de
     // captura suavizada pelo DriftController; o descarte de backlog
     // já limita o atraso, aqui o valor só é medido e logado.
@@ -1568,22 +1473,12 @@ fn run_full_duplex(
     let mut last_report = Instant::now();
     let mut mic_frames_rx: u64 = 0;
     let mut mic_frames_played: u64 = 0;
-    // Fix 8: contador PRÓPRIO do caminho do mic. O
-    // bridge_stats.overruns é compartilhado com o callback de
-    // captura do PC — no teste de fumaça ele marcava 21989 com
-    // zero quadros de mic recebidos, e no s-mint confundiria o
-    // diagnóstico ("a voz some" vs "a captura do PC encheu o
-    // ring"). Este aqui só conta quadro do mic descartado.
-    let mut mic_output_overruns: u64 = 0;
     let mut pc_frames_sent: u64 = 0;
     let mut pc_frames_dropped: u64 = 0;
     let mut pc_underruns: u64 = 0;
     // Correção da Parte 9: contar underrun por iteração vazia inflava
     // o número (~1 por quadro enviado); só fome real conta (5 ms).
     let mut pc_underrun_counter = UnderrunCounter::default();
-    // Monitoramento do microfone (--monitor-mic): último quadro do
-    // microfone, em estéreo, para misturar no áudio do PC.
-    let mut last_mic_frame = [0.0f32; PC_AUDIO_FRAME_SAMPLES];
     let mut hb_err_logged = false;
     let mut send_err_logged = false;
     let mut in_backoff = Backoff::default();
@@ -1708,10 +1603,7 @@ fn run_full_duplex(
                                 sum_sq += v * v;
                             }
                             if !samples.is_empty() {
-                                // VU do mic (fix 7): só os quadros
-                                // recebidos do celular — o medidor
-                                // compartilhado misturava a música.
-                                mic_meter.update(
+                                bridge_stats.input_meter.update(
                                     peak,
                                     (sum_sq / samples.len() as f32).sqrt(),
                                 );
@@ -1798,20 +1690,8 @@ fn run_full_duplex(
                     .iter()
                     .map(|&s| (s as f32 / 32768.0 * gain).clamp(-1.0, 1.0))
                     .collect();
-                let in_ch = jb_channels as usize;
-                // Monitoramento (--monitor-mic): guarda o último
-                // quadro do microfone, em estéreo, para misturar no
-                // áudio do PC que vai para o celular. Sem o flag, o
-                // quadro é guardado mas nunca misturado.
-                if in_ch == 1 {
-                    for (i, &v) in frame_f32.iter().enumerate() {
-                        last_mic_frame[i * 2] = v;
-                        last_mic_frame[i * 2 + 1] = v;
-                    }
-                } else {
-                    last_mic_frame.copy_from_slice(&frame_f32[..PC_AUDIO_FRAME_SAMPLES]);
-                }
                 let mut dropped = false;
+                let in_ch = jb_channels as usize;
                 for chunk in frame_f32.chunks_exact(in_ch) {
                     if !push_frame_mapped(
                         &mut pb.prod,
@@ -1823,7 +1703,7 @@ fn run_full_duplex(
                     }
                 }
                 if dropped {
-                    mic_output_overruns += 1;
+                    bridge_stats.overruns.fetch_add(1, Ordering::Relaxed);
                 }
                 mic_frames_played += 1;
             }
@@ -1862,15 +1742,9 @@ fn run_full_duplex(
                     }
                     sum_sq += s * s;
                 }
-                // VU da captura (fix 7): só os quadros enviados ao
-                // celular — o medidor compartilhado misturava o mic.
-                cap_meter.update(peak, (sum_sq / frame.len() as f32).sqrt());
-                // Monitoramento (--monitor-mic): mistura a voz no
-                // áudio do PC que vai para o celular (teste de
-                // qualidade). Sem o flag, o quadro segue puro.
-                if monitor_mic {
-                    mix_monitor_frame(&mut frame, &last_mic_frame, 0.5);
-                }
+                bridge_stats
+                    .output_meter
+                    .update(peak, (sum_sq / frame.len() as f32).sqrt());
                 let pcm = pack_stereo_frame(&frame, params.output_volume.get());
                 match transport.send_audio(true, &pcm) {
                     Ok(()) => {
@@ -1895,7 +1769,7 @@ fn run_full_duplex(
                 }
                 thread::sleep(Duration::from_millis(2));
             } else if sent_now > 0 {
-                pc_underrun_counter.note_sent(now);
+                pc_underrun_counter.note_sent();
             }
         }
 
@@ -1918,27 +1792,14 @@ fn run_full_duplex(
         }
 
         if last_report.elapsed() >= Duration::from_secs(2) {
-            // Roteamento explícito (correção da Parte 9, fix 5):
-            // revalida a cada relatório — cobre streams recriados
-            // após falha, sem depender do sink/fonte padrão.
-            router.ensure(true, true);
-            let (mic_peak, mic_rms) = mic_meter.take_snapshot();
-            let (cap_peak, cap_rms) = cap_meter.take_snapshot();
-            // Correção da Parte 9, fix 6: o RTT expira sem eco novo
-            // (em vez de ficar congelado no log) e o aviso sai uma
-            // vez quando a medição para e quando ela volta.
-            let rtt_now = rtt.last_rtt_ms_at(Instant::now());
-            if rtt_now.is_none() && rtt.samples() > 0 && !rtt_stale_warned {
-                warn!("Sem eco de heartbeat há mais de 3 s — RTT sem medição (o eco do celular parou de chegar na porta 4051); o áudio continua, só a medição de latência está parada.");
-                rtt_stale_warned = true;
-            } else if rtt_now.is_some() && rtt_stale_warned {
-                info!("Eco de heartbeat voltou — RTT medido de novo.");
-                rtt_stale_warned = false;
-            }
-            let rtt_txt = rtt_now
+            let (mic_peak, mic_rms) = bridge_stats.input_meter.take_snapshot();
+            let (cap_peak, cap_rms) = bridge_stats.output_meter.take_snapshot();
+            let rtt_txt = rtt
+                .last_rtt_ms()
                 .map(|v| format!("{:.1}", v))
                 .unwrap_or_else(|| "-".to_string());
-            let oneway_txt = rtt_now
+            let oneway_txt = rtt
+                .last_rtt_ms()
                 .map(|v| format!("{:.1}", v / 2.0))
                 .unwrap_or_else(|| "-".to_string());
             let cpu_txt = cpu_meter
@@ -1946,7 +1807,7 @@ fn run_full_duplex(
                 .map(|v| format!("{:.0}%", v))
                 .unwrap_or_else(|| "-".to_string());
             info!(
-                "Full-duplex mic rx={} quadros={} plc={} VU mic={:+.1}/{:+.1} dBFS | pc tx={} descartados={} underruns={} VU cap={:+.1}/{:+.1} dBFS | rtt={}ms (ida~{}ms) | cpu={} | drift mic={:+}ppm pc={:+}ppm | monitor={} | sessão={:?} reconexões={} | mic jb={} und_saída={} over={}",
+                "Full-duplex mic rx={} quadros={} plc={} VU mic={:+.1}/{:+.1} dBFS | pc tx={} descartados={} underruns={} VU cap={:+.1}/{:+.1} dBFS | rtt={}ms (ida~{}ms) | cpu={} | drift mic={:+}ppm pc={:+}ppm | sessão={:?} reconexões={}",
                 mic_frames_rx,
                 mic_frames_played,
                 stats.plc_frames.load(Ordering::Relaxed),
@@ -1962,18 +1823,8 @@ fn run_full_duplex(
                 cpu_txt,
                 bridge_stats.drift_ppm.load(Ordering::Relaxed),
                 send_drift_ppm,
-                if monitor_mic { "on" } else { "off" },
                 transport.session_state(),
-                reconnects,
-                // Correção da Parte 9, fix 8 — saúde do caminho do
-                // microfone, que não aparecia no log: profundidade do
-                // jitter buffer do mic, underruns do callback de
-                // saída (fome real na hora de tocar o mic) e overruns
-                // (quadros do mic descartados porque o ring de saída
-                // estava cheio). Se a voz some, é aqui que aparece.
-                mic_jb.as_ref().map(|jb| jb.buffered_frames()).unwrap_or(0),
-                bridge_stats.underruns.load(Ordering::Relaxed),
-                mic_output_overruns,
+                reconnects
             );
             last_report = Instant::now();
         }
@@ -1982,13 +1833,12 @@ fn run_full_duplex(
     drop(capture.take());
     drop(playback.take());
     info!(
-        "Full-duplex encerrado. Mic: {} quadros recebidos, {} reproduzidos. PC: {} quadros enviados ({} descartados). Reconexões: {}. Ressincronizações do jitter do mic: {}. RTT médio: {} ms ({} amostras). {}",
+        "Full-duplex encerrado. Mic: {} quadros recebidos, {} reproduzidos. PC: {} quadros enviados ({} descartados). Reconexões: {}. RTT médio: {} ms ({} amostras). {}",
         mic_frames_rx,
         mic_frames_played,
         pc_frames_sent,
         pc_frames_dropped,
         reconnects,
-        mic_jb.as_ref().map(|jb| jb.resyncs()).unwrap_or(0),
         rtt.avg_rtt_ms()
             .map(|v| format!("{:.1}", v))
             .unwrap_or_else(|| "-".to_string()),
@@ -2225,29 +2075,6 @@ mod tests {
         assert!(samples[2..].iter().all(|&v| v == 0));
     }
 
-    /// Correção da Parte 9, fix 5 (--monitor-mic): a mistura soma
-    /// o microfone (com ganho) no quadro do PC, com limite.
-    #[test]
-    fn mix_monitor_frame_adds_mic_and_clamps() {
-        // PC em silêncio + mic 0.4 a 0.5x = 0.2 nos dois canais.
-        let mut frame = [0.0f32; PC_AUDIO_FRAME_SAMPLES];
-        let mic = [0.4f32; PC_AUDIO_FRAME_SAMPLES];
-        mix_monitor_frame(&mut frame, &mic, 0.5);
-        assert!(frame.iter().all(|&v| (v - 0.2).abs() < 1e-6));
-        // PC 0.6 + mic 0.9 a 0.5x = 1.05 -> limita em 1.0.
-        let mut loud = [0.6f32; PC_AUDIO_FRAME_SAMPLES];
-        let mic_loud = [0.9f32; PC_AUDIO_FRAME_SAMPLES];
-        mix_monitor_frame(&mut loud, &mic_loud, 0.5);
-        assert!(loud.iter().all(|&v| v == 1.0));
-        // Ganho 0 ou microfone em silêncio: o quadro não muda.
-        let mut untouched = [0.3f32; PC_AUDIO_FRAME_SAMPLES];
-        mix_monitor_frame(&mut untouched, &mic, 0.0);
-        assert!(untouched.iter().all(|&v| v == 0.3));
-        let mut untouched2 = [0.3f32; PC_AUDIO_FRAME_SAMPLES];
-        mix_monitor_frame(&mut untouched2, &[0.0f32; PC_AUDIO_FRAME_SAMPLES], 0.5);
-        assert!(untouched2.iter().all(|&v| v == 0.3));
-    }
-
     /// Bug da Parte 8: o emissor retirava só 2 amostras por quadro
     /// (pop_frame) e empacotava 480 — o buffer enchia e o envio
     /// travava. pop_full_stereo_frame deve retirar um quadro inteiro.
@@ -2316,63 +2143,19 @@ mod tests {
 
     /// Correção da Parte 9: o loop de envio gira mais rápido que a
     /// cadência de 5 ms da captura, então "iteração sem quadro" não
-    /// é underrun. Correção da Parte 9, fix 6: só conta quando
-    /// passou um período inteiro de quadro (10 ms) desde o último
-    /// quadro enviado sem nada para enviar — antes do primeiro
-    /// quadro, não conta.
+    /// é underrun — só fome real conta, no máximo 1 a cada 5 ms.
     #[test]
     fn underrun_counter_counts_real_starvation_only() {
         let mut c = UnderrunCounter::default();
         let t0 = Instant::now();
-        // Antes do primeiro quadro enviado: esperando a captura,
-        // não é fome.
+        assert!(c.note_empty(t0));
+        // Mesma iteração / logo depois: não conta de novo.
         assert!(!c.note_empty(t0));
-        assert!(!c.note_empty(t0 + Duration::from_millis(20)));
-        c.note_sent(t0);
-        // Dentro do intervalo do próximo quadro: não conta.
-        assert!(!c.note_empty(t0 + Duration::from_millis(2)));
-        assert!(!c.note_empty(t0 + Duration::from_millis(9)));
-        // Passou um período inteiro de quadro sem nada: conta.
-        assert!(c.note_empty(t0 + Duration::from_millis(11)));
-        // Logo depois: não conta de novo (no máximo 1 a cada 5 ms).
-        assert!(!c.note_empty(t0 + Duration::from_millis(12)));
-        assert!(c.note_empty(t0 + Duration::from_millis(16)));
-        // Quadro enviado recomeça a contagem do zero.
-        c.note_sent(t0 + Duration::from_millis(16));
-        assert!(!c.note_empty(t0 + Duration::from_millis(20)));
-        assert!(c.note_empty(t0 + Duration::from_millis(27)));
-    }
-
-    /// Correção da Parte 9, fix 7: os medidores VU do full-duplex
-    /// têm que ser independentes — o "VU mic" só recebe os
-    /// quadros do celular e o "VU cap" só os quadros do PC. O
-    /// bug era usar o `bridge_stats` compartilhado, que os
-    /// callbacks CPAL também alimentam (captura -> input_meter,
-    // reprodução -> output_meter): o VU do mic passava a
-    // acompanhar o VU da captura, parecendo que o microfone
-    // tocava a música. Dois medidores separados não vazam um
-    // para o outro.
-    #[test]
-    fn full_duplex_meters_are_independent() {
-        use crate::audio::processing::LevelMeter;
-        let mic = LevelMeter::default();
-        let cap = LevelMeter::default();
-        // Só a captura (música alta) alimenta o medidor dela.
-        cap.update(1.0, 0.8);
-        let (mic_peak, mic_rms) = mic.take_snapshot();
-        assert_eq!(mic_peak, 0.0, "o VU do mic não pode ver a música");
-        assert_eq!(mic_rms, 0.0);
-        let (cap_peak, cap_rms) = cap.take_snapshot();
-        assert_eq!(cap_peak, 1.0);
-        assert_eq!(cap_rms, 0.8);
-        // Só o microfone (voz) alimenta o medidor dele: o pico da
-        // captura volta a 0 no próximo snapshot (o pico zera ao
-        // ler); o RMS guarda o último valor, não o da voz.
-        mic.update(0.5, 0.25);
-        let (cap_peak2, _) = cap.take_snapshot();
-        assert_eq!(cap_peak2, 0.0, "o pico da captura não pode ver a voz");
-        let (mic_peak2, mic_rms2) = mic.take_snapshot();
-        assert_eq!(mic_peak2, 0.5);
-        assert_eq!(mic_rms2, 0.25);
+        assert!(!c.note_empty(t0 + Duration::from_millis(4)));
+        // 5 ms depois, ainda vazio: conta mais um.
+        assert!(c.note_empty(t0 + Duration::from_millis(5)));
+        // Quadro enviado zera a cadência: a próxima fome conta.
+        c.note_sent();
+        assert!(c.note_empty(t0 + Duration::from_millis(6)));
     }
 }

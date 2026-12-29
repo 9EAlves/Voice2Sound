@@ -245,24 +245,13 @@ pub fn learn_remote(
 /// recebe. Quando o eco chega, o RTT é o tempo entre envio e eco, e
 /// a latência de ida é estimada como RTT/2. Amostras com mais de 2 s
 /// são descartadas (eco perdido ou sessão caída).
-///
-/// Correção da Parte 9, fix 6: o último RTT ficava congelado para
-/// sempre quando o eco parava de chegar (no s-mint, travou em
-/// 1862,7 ms por ~1 min) — o log mostrava um número velho como se
-/// fosse atual. Agora a amostra expira: sem eco novo por 3 s, o
-/// RTT passa a ser "sem medição" até o eco voltar.
 #[derive(Debug, Default)]
 pub struct RttEstimator {
     pending: std::collections::VecDeque<(u16, Instant)>,
     last_rtt: Option<Duration>,
-    last_sample_at: Option<Instant>,
     samples: u64,
     sum: Duration,
 }
-
-/// Sem eco novo por este tempo, o último RTT é considerado velho
-/// e deixa de ser mostrado (em vez de ficar congelado no log).
-const RTT_STALE_AFTER: Duration = Duration::from_secs(3);
 
 impl RttEstimator {
     pub fn new() -> Self {
@@ -286,22 +275,14 @@ impl RttEstimator {
         let (_, sent_at) = self.pending.remove(pos).expect("posição válida");
         let rtt = now.duration_since(sent_at);
         self.last_rtt = Some(rtt);
-        self.last_sample_at = Some(now);
         self.samples += 1;
         self.sum += rtt;
         Some(rtt)
     }
 
-    /// Último RTT medido, em ms — mas só se a amostra for recente:
-    /// sem eco novo por mais de 3 s, devolve `None` (sem medição),
-    /// em vez de mostrar um valor congelado no log.
-    pub fn last_rtt_ms_at(&self, now: Instant) -> Option<f64> {
-        match (self.last_rtt, self.last_sample_at) {
-            (Some(rtt), Some(at)) if now.duration_since(at) <= RTT_STALE_AFTER => {
-                Some(rtt.as_secs_f64() * 1000.0)
-            }
-            _ => None,
-        }
+    /// Último RTT medido, em ms.
+    pub fn last_rtt_ms(&self) -> Option<f64> {
+        self.last_rtt.map(|d| d.as_secs_f64() * 1000.0)
     }
 
     /// RTT médio de todas as amostras, em ms.
@@ -537,13 +518,6 @@ pub struct UdpTransport {
     socket: UdpSocket,
     remote: SocketAddr,
     next_seq: u16,
-    /// Seq dos heartbeats (correção da Parte 9, fix 8): antes o
-    /// heartbeat usava o mesmo contador dos quadros de áudio — cada
-    /// heartbeat de 1 s consumia uma seq de áudio e o receptor do
-    /// outro lado via um buraco de 1 quadro por segundo, gerando PLC
-    /// periódico (um "blip" regular) e contando perda que não
-    /// existia. Áudio e heartbeat agora têm contadores próprios.
-    next_hb_seq: u16,
     next_timestamp: u32,
     last_rx: Option<Instant>,
     last_hb_tx: Instant,
@@ -563,7 +537,6 @@ impl UdpTransport {
             socket,
             remote,
             next_seq: 0,
-            next_hb_seq: 0,
             next_timestamp: 0,
             last_rx: None,
             last_hb_tx: Instant::now() - HEARTBEAT_INTERVAL,
@@ -603,9 +576,9 @@ impl UdpTransport {
         if self.last_hb_tx.elapsed() < HEARTBEAT_INTERVAL {
             return Ok(false);
         }
-        let pkt = Packet::heartbeat(self.next_hb_seq, self.next_timestamp);
-        self.last_hb_seq = Some(self.next_hb_seq);
-        self.next_hb_seq = self.next_hb_seq.wrapping_add(1);
+        let pkt = Packet::heartbeat(self.next_seq, self.next_timestamp);
+        self.last_hb_seq = Some(self.next_seq);
+        self.next_seq = self.next_seq.wrapping_add(1);
         let buf = pkt.encode();
         self.socket.send_to(&buf, self.remote)?;
         self.stats
@@ -905,37 +878,6 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_seq_is_separate_from_audio_seq() {
-        // Correção da Parte 9, fix 8: o heartbeat não pode consumir
-        // seq de áudio — cada heartbeat roubava 1 quadro por segundo
-        // do receptor (PLC periódico + perda contada à toa). A seq
-        // anda antes do envio, então o teste vale mesmo com o UDP
-        // bloqueado nesta VM (o send falha, o contador já andou).
-        let stats = Arc::new(UdpStats::default());
-        let mut t = UdpTransport::bind(0, "127.0.0.1:9".parse().expect("addr"), stats)
-            .expect("bind");
-        let pcm = pcm_frame(0, 1);
-        for _ in 0..3 {
-            let _ = t.send_audio(false, &pcm);
-        }
-        assert_eq!(t.next_seq, 3, "3 quadros de áudio: seqs 0, 1, 2");
-        // Primeiro heartbeat: contador próprio, começando em 0 — a
-        // seq de áudio não mexe.
-        let _ = t.send_heartbeat_if_due();
-        assert_eq!(t.last_heartbeat_seq(), Some(0));
-        assert_eq!(t.next_seq, 3, "heartbeat não consumiu seq de áudio");
-        // Mais áudio segue sem buraco: próxima seq de áudio é 3.
-        let _ = t.send_audio(false, &pcm);
-        assert_eq!(t.next_seq, 4);
-        // Segundo heartbeat (intervalo vencido à força): seq 1 no
-        // contador próprio, áudio intacto.
-        t.last_hb_tx = Instant::now() - HEARTBEAT_INTERVAL - Duration::from_millis(1);
-        let _ = t.send_heartbeat_if_due();
-        assert_eq!(t.last_heartbeat_seq(), Some(1));
-        assert_eq!(t.next_seq, 4);
-    }
-
-    #[test]
     fn transport_loopback_audio_roundtrip() {
         let stats_a = Arc::new(UdpStats::default());
         let stats_b = Arc::new(UdpStats::default());
@@ -997,10 +939,7 @@ mod tests {
         assert!(rtt >= Duration::from_millis(12));
         assert!(rtt < Duration::from_millis(100));
         assert_eq!(est.samples(), 1);
-        assert!(est
-            .last_rtt_ms_at(t0 + Duration::from_millis(12))
-            .expect("ms")
-            >= 12.0);
+        assert!(est.last_rtt_ms().expect("ms") >= 12.0);
         // O mesmo eco de novo não conta duas vezes.
         assert!(est.note_received(10, t0 + Duration::from_millis(20)).is_none());
         assert_eq!(est.samples(), 1);
@@ -1016,28 +955,8 @@ mod tests {
             .note_received(5, t0 + Duration::from_secs(3))
             .is_none());
         assert_eq!(est.samples(), 0);
-        assert!(est.last_rtt_ms_at(t0 + Duration::from_secs(3)).is_none());
+        assert!(est.last_rtt_ms().is_none());
         assert!(est.avg_rtt_ms().is_none());
-    }
-
-    #[test]
-    fn rtt_last_sample_expires_without_new_echo() {
-        // Correção da Parte 9, fix 6: o RTT não pode ficar
-        // congelado no log quando o eco para de chegar — sem eco
-        // novo por 3 s, a medição expira.
-        let mut est = RttEstimator::new();
-        let t0 = Instant::now();
-        est.note_sent(7, t0);
-        est.note_received(7, t0 + Duration::from_millis(20));
-        assert!(est.last_rtt_ms_at(t0 + Duration::from_millis(20)).is_some());
-        assert!(est.last_rtt_ms_at(t0 + Duration::from_secs(2)).is_some());
-        assert!(est.last_rtt_ms_at(t0 + Duration::from_secs(4)).is_none());
-        // Eco novo reativa a medição.
-        est.note_sent(8, t0 + Duration::from_secs(4));
-        est.note_received(8, t0 + Duration::from_secs(4) + Duration::from_millis(10));
-        assert!(est
-            .last_rtt_ms_at(t0 + Duration::from_secs(4) + Duration::from_millis(10))
-            .is_some());
     }
 
     /// Correção da Parte 9: o jitter buffer é a fila de adaptação de

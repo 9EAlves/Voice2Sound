@@ -2,7 +2,7 @@
 
 Alvo de teste: **Samsung Galaxy M23 5G (SM-M236B/DS), Android 14, One UI 6.1**.
 PC: Linux Mint 22.3, PipeWire 1.0.5, dispositivos virtuais da Parte 1 já criados.
-App versão **0.9.10** (a tela principal mostra "Versão 0.9.10").
+App versão **0.9.3** (a tela principal mostra "Versão 0.9.3").
 
 ## O que a Parte 9 faz
 
@@ -253,16 +253,7 @@ para falar. O microfone do fone nunca é usado neste modo.
   garante é não pedir o SCO: sem SCO, não há motivo para o
   sistema trocar para o HFP. Se em algum aparelho o A2DP cair
   mesmo assim, o log mostra "A2DP: não" e o som fica no
-  alto-falante; o teste no s-mint é o que confirma. Desde a
-  0.9.6 (fix 7), a rota REAL é verificada pelo
-  `AudioTrack.routedDevice` a cada 200 ms: se a reprodução
-  estiver de fato no alto-falante, o microfone é travado
-  (envia silêncio, a sessão continua Alive) e a tela avisa
-  "alto-falante (música: microfone pausado)", até a rota
-  voltar para o fone — porque, com a reprodução no
-  alto-falante, o microfone do celular só captaria o
-  alto-falante (foi assim que a música chegou como
-  "microfone").
+  alto-falante; o teste no s-mint é o que confirma.
 
 O que conferir no teste: pareie o fone, escolha "Bluetooth
 (música)" e confira que a música toca no fone com qualidade de
@@ -271,388 +262,17 @@ chega no Discord falando perto do celular; desconecte o fone
 com o app rodando — a saída tem que voltar sozinha para o
 alto-falante.
 
-## Correção pós-teste da Parte 9 (0.9.5): microfone voltando no áudio do PC
-
-Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.4: o som do
-microfone estava saindo no áudio do celular. Não era retorno
-acústico (alto-falante → microfone) — era roteamento dentro do
-PC: o `--full-duplex` escreve o microfone do celular no sink
-**padrão** (`alsa:pipewire`), e o sink padrão no s-mint era o
-`voice2sound-speaker`. A voz entrava no mesmo sink de onde o PC
-captura o áudio para mandar de volta ao celular — a voz voltava
-no fone.
-
-- **Roteamento explícito, sem depender do padrão.** Depois de
-  abrir os streams, o PC move os **seus próprios** streams com
-  `pactl` (`src/audio/routing.rs`): a reprodução do microfone
-  vai para o `voice2sound-mic-sink` e a captura vem do
-  `voice2sound-speaker.monitor`. Só streams do próprio processo
-  (mesmo PID, com fallback no nome do binário) são movidos — o
-  player de música e os outros apps não são tocados. O
-  roteamento é revalidado a cada relatório (2 s), para cobrir
-  streams recriados após falha. Vale para `--full-duplex`,
-  `--android-mic` (só a saída) e `--pc-audio` (só a captura).
-  Se o `pactl` não existir ou os dispositivos virtuais não
-  estiverem criados, o app avisa no log e continua rodando como
-  antes — aí a rota tem que ser acertada à mão (ver seção 1).
-- **Proteção contra o loopback.** Se um stream nosso estiver no
-  speaker (ou a captura no monitor do mic-sink), o log avisa
-  que a voz estava voltando no áudio do celular e move na hora.
-- **Monitoramento como opção (não some).** O Eduardo quer ouvir
-  a própria voz para testar a qualidade dela — então o
-  comportamento não some, vira opção, desligada por padrão:
-  - No PC: flag `--monitor-mic` no `--full-duplex` — mistura o
-    microfone (metade do volume) no áudio do PC enviado ao
-    celular. O log mostra `monitor=on/off` a cada 2 s.
-  - No celular: botão "Ouvir minha voz" na tela do app — mistura
-    o microfone na reprodução do celular, valendo na hora, com o
-    app rodando. Desligado por padrão.
-  - Sem a opção, a voz **nunca** aparece no áudio do celular.
-
-O que conferir no teste: com música tocando, fale no microfone
-— a voz tem que chegar no Discord e **não** pode aparecer no
-áudio do fone; ligue o "Ouvir minha voz" (ou rode o PC com
-`--monitor-mic`) e confira que a sua voz passa a sair no fone,
-junto com a música; desligue e confira que ela some de novo.
-No log do PC, o roteamento tem que aparecer como "Roteamento
-explícito ativo" e nenhum aviso de loopback.
-
-## Correção pós-teste da Parte 9 (0.9.6, só PC): o roteamento não movia o stream
-
-Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.5: a voz
-continuava voltando no fone, mesmo com `monitor=off`. A prova
-estava no `pactl`: o stream `application.name = "PipeWire ALSA
-[voice2sound]"` (o áudio do microfone) estava no sink 162, o
-`voice2sound-speaker` (RUNNING), e o `voice2sound-mic-sink`
-(143) estava SUSPENDED — nada escrevendo nele. Ou seja, o
-`routing.rs` da 0.9.5 não tinha movido nada.
-
-- **Causa.** A 0.9.5 identificava "nosso" stream só por
-  `application.process.id` (PID próprio, com fallback no nome do
-  binário). Mas o stream que o PipeWire mostra para a saída ALSA
-  do CPAL é `application.name = "PipeWire ALSA [voice2sound]"`,
-  com `media.name = "ALSA Playback"` — sem PID nem binário no
-  bloco para casar. E quando achava zero streams nossos, o
-  roteador não logava nada: a falha era invisível.
-- **Correção.** A identificação agora usa todos os sinais que o
-  PipeWire dá: PID, binário, o cliente dono do stream (via
-  `pactl list clients`) e `application.name` contendo
-  `voice2sound`. Depois de mover, o app relê as listas e confere
-  se o stream ficou no lugar certo — movimento que não pega vira
-  aviso no log. E se nenhum stream nosso for encontrado, o log
-  avisa alto, mostrando os streams que existem (nunca mais
-  silencioso). O PID presente continua decidindo sozinho: outro
-  PID é outro processo, mesmo com o nome parecido.
-- **RTT sem medição.** No mesmo teste, o `rtt` ficou travado em
-  1862,7 ms por ~1 min e depois voltou sozinho para ~8 ms. A
-  causa é o eco de heartbeat: quando ele para de chegar na porta
-  4051, o último valor ficava congelado no log como se fosse
-  atual. Agora a amostra expira: sem eco novo por 3 s, o log
-  mostra `rtt=-` e avisa uma vez ("sem eco de heartbeat"),
-  avisando de novo quando o eco volta. O áudio não depende do
-  eco — só a medição de latência para.
-- **Underruns.** No mesmo log, os underruns subiam ~1 por quadro
-  enviado, mesmo com o áudio fluindo normal. Era o contador, não
-  o áudio: a versão anterior zerava a cadência a cada quadro
-  enviado, então a primeira sondagem vazia do loop (ainda dentro
-  do intervalo do próximo quadro de 5 ms) contava como underrun.
-  Agora só conta quando passou um período inteiro de quadro
-  (10 ms) desde o último quadro enviado sem nada para enviar, e
-  antes do primeiro quadro não conta.
-- **Versão do app.** Só mudou o PC (roteamento, RTT, contador),
-  então o app continua na 0.9.5.
-
-O que conferir no teste: com o app rodando, `pactl list
-sink-inputs` tem que mostrar o stream do voice2sound no
-`voice2sound-mic-sink`, não no speaker; com música tocando,
-fale no microfone — a voz chega no Discord e **não** aparece no
-fone. No log do PC tem que aparecer "Roteamento explícito
-ativo" com a lista dos streams; se aparecer "ROTEAMENTO:
-nenhum stream do voice2sound encontrado", copie as linhas de
-streams do log e o `pactl list sink-inputs` completo.
-
-## Correção pós-teste da Parte 9 (0.9.6): música chegando como "microfone"
-
-Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.5 e o
-roteamento do fix 6 verificado certo (`pactl`: reprodução no
-mic-sink 143, captura no monitor 162): o gravador no
-`voice2sound-mic` gravou a música do PC, não a voz — e com a
-música pausada, o microfone não captava nada, nem a voz. Duas
-causas juntas:
-
-- **No PC, os medidores VU do log estavam cruzados.** O
-  `bridge_stats` é compartilhado com os callbacks CPAL: o
-  callback da captura alimenta o `input_meter` com a música do
-  PC e o callback da reprodução alimenta o `output_meter` com o
-  microfone. No full-duplex, o "VU mic" do log misturava a
-  música e andava junto com o "VU cap", parecendo que a saída
-  do microfone tocava a música. A fiação dos buffers estava
-  certa (verificado no código: o microfone toca só o jitter
-  buffer do celular, a captura só vai para o envio UDP) — o
-  que estava cruzado era o medidor. Agora o full-duplex usa
-  medidores próprios por direção: o do mic só recebe os quadros
-  recebidos do celular, o da captura só os quadros enviados ao
-  celular. O monitoramento "Ouvir minha voz" também foi
-  verificado: ele só mistura na reprodução do celular, nunca no
-  envio do microfone.
-- **No celular, a rota pedida não era a rota real.** A
-  reprodução podia cair para o alto-falante mesmo com o fone
-  A2DP conectado — e o microfone do celular captava o
-  alto-falante. Agora a rota real é verificada pelo
-  `AudioTrack.routedDevice` a cada 200 ms e registrada no log
-  ("Reprodução roteada para: ..."). No modo "Bluetooth
-  (música)", se a reprodução estiver de fato no alto-falante, o
-  microfone é travado (envia silêncio, a sessão continua Alive)
-  e a tela avisa; quando a rota volta para o fone, o microfone
-  retoma sozinho. A captura no modo de música força o
-  microfone embutido (`setPreferredDevice`) e registra RMS +
-  rota a cada 5 s no log, para provar se o `AudioRecord` capta
-  de verdade.
-
-O que conferir no teste: grave o `voice2sound-mic` — tem que
-sair a voz, não a música; fale com música tocando sem se ouvir
-no fone; com a música pausada, fale — a voz tem que chegar. No
-log do celular (`adb logcat -s Voice2SoundMic`), confira
-"Reprodução roteada para: Bluetooth (A2DP)" e "captura: rms=..."
-se mexendo quando você fala. Se aparecer "microfone pausado",
-a reprodução caiu para o alto-falante: conecte o fone de novo.
-
-## Correção pós-teste da Parte 9 (0.9.7): microfone não captava a voz em nenhum modo, e a música chiava/travava
-
-Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.6: nos 4
-modos (automático, fone, música e alto-falante), sem música, o
-microfone não reproduzia nada; com a música ligada, o microfone
-recebia ela (audível nas gravações). A voz não chegava em nenhum
-modo, e a música chegava em todos. A música ainda tinha chiados
-leves parecidos com handshake de modem discado e travamentos.
-
-- **A trava do microfone do fix 7 podia ficar errada.** Ela só
-  era avaliada quando a rota mudava, e o valor da rota
-  sobrevivia à recriação do track — a trava podia ficar ligada
-  sem motivo (microfone mudo) ou desligada com a reprodução no
-  alto-falante. Agora ela é avaliada a cada 200 ms, só trava
-  com a rota confirmada fora do fone (2 leituras seguidas) E
-  reprodução audível — com a música pausada, a voz passa — e é
-  reavaliada do zero a cada track novo.
-- **O nível da reprodução ficava congelado.** Ele só era
-  atualizado quando chegava quadro; se a música parasse, o
-  nível ficava alto para sempre e o ducking do microfone (e a
-  trava) ficavam errados. Agora ele decai a cada 200 ms.
-- **O microfone embutido agora é forçado sempre que não há fone
-  em uso** (alto-falante e automático sem fone, além do modo de
-  música): sem isso, a fonte VOICE_COMMUNICATION podia cair num
-  microfone que não é o do celular e a voz nunca chegava.
-- **Diagnóstico ao vivo na tela do app:** uma linha "Mic: RMS
-  ... · rota: ... · travado: ... · modo: ..." mostra 1x por
-  segundo se o microfone está captando — RMS ~0 falando = a
-  captura está morta; RMS alto sem falar = vazamento.
-- **Heartbeat com seq própria (PC e celular):** o heartbeat não
-  consome mais seq de áudio — sumiu 1 PLC por segundo nos dois
-  sentidos. O log do PC agora mostra também a saúde do caminho
-  do mic (`mic jb=... und_saída=... over=...`).
-- **Música suavizada:** jitter do receiver de 30 ms para 40 ms,
-  buffer do AudioTrack dobrado e retentativa de escrita parcial
-  — somem os cortes que viravam travamento e chiado.
-
-O que conferir no teste: na tela do app, a linha "Mic: RMS ..."
-tem que subir quando você fala e ficar perto de zero em
-silêncio; grave o `voice2sound-mic` com a música pausada — tem
-que sair a voz; com música tocando, a voz tem que chegar sem a
-música dominar, e a música não pode chiar nem travar.
-
-## Correção pós-teste da Parte 9 (0.9.8): trava do microfone e microfone forçado removidos
-
-Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.7: o
-problema se manteve — o microfone não captava a voz em nenhum
-modo. A análise do que mudou da 0.9.4 (onde o microfone
-funcionava) para a 0.9.7 mostrou só três mudanças no caminho do
-microfone no celular (o botão de monitoramento, a trava do
-microfone e o microfone embutido forçado) e, no PC, o roteador
-que só passou a mover os streams no fix 6. A tela do app
-mostrava "Mic: ---" — nenhum diagnóstico chegava, ou seja, a
-captura não entregava nada.
-
-- **A trava do microfone foi removida por completo.** Ela mutava
-  a captura quando a rota caía no alto-falante e podia ficar
-  errada para sempre. Agora, se a reprodução estiver de fato no
-  alto-falante no modo "Bluetooth (música)", a tela só avisa
-  ("alto-falante (música: som no alto-falante)") — a captura
-  nunca é tocada, nada de enviar silêncio no lugar da voz.
-- **O microfone embutido forçado foi removido.** O
-  `setPreferredDevice` podia cair num dispositivo que não capta
-  (ou deixar a captura presa no microfone do fone). A captura
-  volta ao padrão do sistema em todos os modos.
-- **O diagnóstico ao vivo agora é enviado mesmo quando a leitura
-  não traz quadro.** Antes, se o `AudioRecord` não devolvesse
-  nada, a tela ficava em "Mic: ---" para sempre; agora mostra
-  RMS 0.0000 — dá para distinguir "captura viva mas em
-  silêncio" de "captura sem entregar nada".
-- **No PC, o stream de saída é movido antes do primeiro quadro
-  de áudio.** O `Router::ensure_before_first_frame` espera (até
-  2 s) o stream aparecer no PipeWire e ser movido para o
-  `voice2sound-mic-sink`; antes, uma única chamada na largada
-  podia não achar o stream e o primeiro quadro ia para o
-  sink padrão. Se o tempo esgotar, o app segue e o ciclo de 2 s
-  continua tentando.
-
-O que conferir no teste: aplique o patch, rebuild o APK e
-confirme "Versão 0.9.8" na tela; rode o full-duplex; com a
-música pausada, fale — o "Mic: RMS" tem que subir na tela e a
-voz tem que sair no `voice2sound-mic`; com música tocando, a
-voz tem que chegar sem a música dominar e sem chiado nem
-travamento; repita nos 4 modos (automático, fone, música e
-alto-falante).
-
-## Correção pós-teste da Parte 9 (0.9.9): diagnóstico da captura do microfone
-
-Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.8: o
-microfone continuou sem captar a voz em nenhum modo — e a tela
-continuou em "Mic: --", mesmo com a correção da 0.9.8 que devia
-mostrar 0.0000. O gravador de voz do próprio celular funciona
-(o microfone do celular está bom), então o problema é no app —
-mas a prova nunca foi observada: o log de 5 s do celular nunca
-foi coletado e o mostrador da tela não funciona. A comparação
-desde a Parte 7 (quando o microfone funcionava perfeitamente)
-até hoje mostrou que o caminho de captura cresceu muito
-(roteamento de saída, efeitos, ganho + ducking, monitoramento,
-verificação de rota, medidores) sem que nenhum dos passos
-quebrasse a fiação por si só — por isso o diagnóstico virou
-prova, em vez de outra correção no escuro:
-
-- **Logcat de 1 s na captura.** A cada segundo, uma linha
-  `diag mic 1s:` com fonte em uso, estado do AudioRecord,
-  amostras lidas, quadros e quadros em silêncio no segundo, RMS
-  cru e pico cru, RMS com ganho, ganho e ducking, nível da
-  reprodução, rota de captura (tipo + nome do dispositivo) e
-  envios falhados. Com a música pausada e falando, o RMS cru
-  tem que subir; se ficar ~0, a captura está morta; se subir e
-  a voz não chegar no PC, a perda está depois da captura.
-- **A tela "Mic:" agora mostra o RMS real sem depender do
-  broadcast.** O broadcast do diagnóstico é explícito e o valor
-  fica salvo em preferências; a tela lê as preferências 1x por
-  segundo e mostra o RMS medido no celular. "Mic: --" só aparece
-  se nenhum diagnóstico chegou ainda.
-
-O que conferir no teste: aplique o patch, rebuild o APK e
-confirme "Versão 0.9.9" na tela; rode o full-duplex com a música
-pausada e fale — o "Mic: RMS" tem que subir na tela; num segundo
-terminal, rode `adb logcat -s Voice2SoundMic` e procure as linhas
-`diag mic 1s:` — com a música pausada e falando, `rmsCru` tem
-que subir e `rotaCap` tem que mostrar o microfone embutido (e
-não o do fone Bluetooth); se `rmsCru` ficar ~0 falando, a
-captura está morta no celular; se subir e a voz não sair no
-`voice2sound-mic`, a perda está depois da captura.
-
-## Correção pós-teste da Parte 9 (0.9.10): nível da voz em todos os modos
-
-Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.9 e o
-logcat coletado (`adb logcat -s Voice2SoundMic`, 14:25–15:04).
-O Eduardo falou durante todo o teste, inclusive com a música
-pausada, e a voz não chegou. O diagnóstico provou três coisas:
-
-- **Modo música (fonte MIC): a captura funciona, mas a voz
-  chega muito baixa** — rmsCru ~0.021–0.030 com a música
-  pausada e falando (celular longe da boca, sem AGC na fonte
-  MIC) — e some sob a música, que chega a 0 dBFS. Agora há um
-  AGC de software em todos os modos (ganho total de 2x a 8x,
-  subindo devagar e com limitador rápido no pico para não
-  clipar).
-- **Modos de voz (fonte VOICE_COMMUNICATION): o nível desaba
-  para ~0.003–0.005** mesmo com ducking em 1.00 e reprodução
-  em zero — o AEC (e o processamento do HAL no caminho de voz)
-  suprime a voz sem nada para cancelar. Agora o AEC só fica
-  ligado com o microfone embutido E reprodução audível; com o
-  microfone no fone, ou sem som para cancelar, ele fica
-  desligado e a voz passa inteira. O ducking continua como
-  antes (só atenua com reprodução audível).
-- **Microfone do fone Bluetooth (QCY-T13 ANC, no ouvido):
-  rmsCru ~0.0003–0.0005** — silêncio quase total, 50 a 100x
-  abaixo do microfone embutido, embora o fone estivesse no
-  ouvido: o canal SCO não entrega áudio. Com a rota no fone e
-  o RMS abaixo de 0.001 por mais de 2 s, o SCO é reaberto uma
-  vez (e a captura recriada no SCO novo); se continuar mudo, a
-  captura volta para o microfone embutido e a tela avisa
-  ("microfone do fone sem som — usando o do celular"). O
-  diagnóstico de 1 s ganhou os campos `aec`, `agc`, `sco` e o
-  aviso, e a tela mostra o aviso junto com o RMS.
-- **A reprodução travava por minutos** (taxa de recepção em
-  ~50 quadros/5 s, todos descartados como atrasados, PLC
-  congelado): o jitter buffer ficava travado com o seq esperado
-  à frente do fluxo, e os pacotes que revelariam o salto eram
-  descartados antes de entrar no mapa. Agora um vigia
-  ressincroniza para o quadro mais recente após 20 descartes
-  seguidos como atrasado (o travamento de minutos vira um corte
-  de ~100 ms) e o log mostra `ressinc`.
-
-O que conferir no teste: aplique o patch, rebuild o APK e
-confirme "Versão 0.9.10" na tela; no modo Bluetooth (fone),
-fale com o fone no ouvido — a voz tem que chegar (se a tela
-mostrar o aviso do fone sem som, a voz tem que chegar pelo
-microfone do celular); no modo voz (automático, fone e
-alto-falante), fale com a música pausada — o nível tem que ser
-parecido com o do modo música (ver o `rmsCru` e o `agc` no
-logcat); com música tocando, a voz tem que chegar sem a música
-dominar e a música não pode travar por minutos (ver o `ressinc`
-no log da reprodução).
-
-## Correção pós-teste da Parte 9 (0.9.11): AEC desligado de vez
-
-Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.10 e o
-logcat coletado (`adb logcat -s Voice2SoundMic`, 15:22–15:32,
-328 linhas `diag mic 1s:`). O Eduardo falou durante todo o
-teste e a voz continuou sem chegar, mesmo com o AGC levantando
-o nível (VU mic com picos em 0 dBFS no PC). O logcat provou
-onde a voz morre:
-
-- **O microfone do fone Bluetooth (QCY-T13 ANC) está morto.**
-  rmsCru ~0.0003–0.0005 por minutos no modo voz (HFP), com o
-  SCO ligado e disponível. A reabertura do SCO da 0.9.10
-  falhou, mas o fallback para o microfone embutido funcionou
-  (a rota virou tipo 15, microfone do celular) e o aviso
-  apareceu na tela. Esse mecanismo continua igual.
-- **Depois do fallback, o AEC matou a voz.** Com o microfone
-  embutido e reprodução audível (nívelRepr ~0.02), o AEC ligou
-  e a voz ficou suprimida em rmsCru ~0.0004 falando direto.
-  Mesmo celular, mesmo microfone, mesmo alto-falante: no modo
-  Bluetooth (música), fonte MIC sem AEC, o mesmo microfone
-  capta rmsCru 0.02–0.43 com picos até 0.96, e o PC recebe
-  (VU mic com picos em 0 dBFS). Conclusão: o
-  AcousticEchoCanceler da sessão de captura suprime a voz —
-  ele não é mais criado em modo nenhum, e o campo `aec=` do
-  diagnóstico lê sempre `off`. O AGC (2x–8x, com limitador),
-  o ducking, a reabertura do SCO + fallback e o vigia do
-  jitter buffer continuam iguais.
-- **Risco honesto:** sem AEC, o eco pode voltar quando a
-  reprodução estiver no alto-falante do celular. A proteção
-  que fica é o ducking do microfone (atenua com a reprodução
-  audível) e o volume da reprodução em 0.9. O uso principal é
-  a reprodução no fone Bluetooth, que vaza pouco para o
-  microfone embutido.
-
-O que conferir no teste: aplique o patch, rebuild o APK e
-confirme "Versão 0.9.11" na tela; no modo Bluetooth (fone),
-depois do fallback para o microfone embutido, fale com a
-música pausada — o `rmsCru` do `diag mic 1s:` tem que subir
-acima de 0.01 falando (antes ficava ~0.0004) e o `aec=` tem
-que ler sempre `off`; grave com `parecord
---device=voice2sound-mic /tmp/teste-mic.wav`, fale 5 s e
-ouça com `paplay` — a voz tem que estar inteligível.
-
 ## 1. Preparar o PC (s-mint)
 
 ```bash
 cd ~/Voice2Sound
 # Dispositivos virtuais (se ainda não estiverem ativos):
 pactl list short sinks | grep voice2sound
-# A música vai para o voice2sound-speaker: escolha
+# O sink padrão é o do microfone: é para ele que o PC escreve a voz
+# do celular (o Discord lê a fonte voice2sound-mic, que é o remap
+# desse sink). A música NÃO vai para o sink padrão: escolha
 # Voice2Sound-Speaker como saída no próprio app de música
-# (pavucontrol ou as configurações do app). O roteamento dos
-# streams do Voice2Sound agora é automático (correção 0.9.5):
-# o microfone do celular vai para o voice2sound-mic-sink e a
-# captura vem do voice2sound-speaker.monitor, sem depender do
-# sink/fonte padrão. Confira no log do PC a linha "Roteamento
-# explícito ativo". Se o pactl não estiver disponível, o manual
-# continua valendo:
+# (pavucontrol ou as configurações do app).
 pactl set-default-sink voice2sound-mic-sink
 pactl set-default-source voice2sound-speaker.monitor
 hostname -I   # IP do PC, para digitar no celular
@@ -689,7 +309,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 No celular (Galaxy M23 5G, Android 14):
-1. Abra o app **Voice2Sound Mic** e confira **"Versão 0.9.5"** na tela.
+1. Abra o app **Voice2Sound Mic** e confira **"Versão 0.9.3"** na tela.
 2. Digite o IP do PC e a porta `4052`.
 3. Toque em **Iniciar** e permita o microfone quando pedir. Para usar
    o fone Bluetooth, pareie o fone antes, escolha "Bluetooth (fone)"
@@ -705,12 +325,7 @@ No celular (Galaxy M23 5G, Android 14):
 
 1. **As duas direções juntas, 5 min:** música audível no celular
    e voz do celular no Discord, ao mesmo tempo, sem cortes e sem
-   apito — com fone com fio e no alto-falante. **A voz não pode
-   aparecer no áudio do celular** (era o bug da 0.9.5): com música
-   tocando, fale no microfone e confira que você não se ouve no
-   fone; ligue o "Ouvir minha voz" (ou rode o PC com
-   `--monitor-mic`) e confira que a voz passa a sair no fone;
-   desligue e confira que ela some de novo.
+   apito — com fone com fio e no alto-falante.
 2. **Latência:** no log do PC, `ida~` < 100 ms nas duas direções
    e **estável** (não pode subir com o tempo: era esse o bug — o
    `rtt` foi de 3 ms a 765 ms em 3 min). Se `rtt` estiver alto,
@@ -746,10 +361,9 @@ do PC, então o simulado válido é o `--pc-audio` + `--udp-test`
 da Parte 8. Nesta VM de build o UDP é bloqueado
 (`Operation not permitted`), então testes de rede só valem no
 s-mint; aqui foram rodados `cargo check --tests` (0 warnings) e
-`cargo test` (47 passando, 6 novos: 5 de `routing` e 1 de
-expiração do RTT; o teste do contador de underruns foi
-reescrito para a nova regra). O Kotlin só compila no s-mint (sem SDK
-Android nesta VM) — a sintaxe foi revisada com cuidado.
+`cargo test` (34 passando, 3 novos: `UnderrunCounter`,
+`jitter_buffer_stays_bounded_when_sender_is_faster` e
+`jitter_buffer_resyncs_after_large_gap`).
 
 ## Fora do escopo (próximas partes)
 

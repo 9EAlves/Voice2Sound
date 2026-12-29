@@ -12,8 +12,4 @@
         <item>Fone com fio</item>
         <item>Bluetooth (música)</item>
     </string-array>
-    <!-- Monitoramento do microfone (Parte 9, fix 5): "Ouvir minha
-         voz" — desliga por padrão, para a voz não voltar no áudio. -->
-    <string name="monitor_mic">Ouvir minha voz (monitorar o microfone)</string>
-    <string name="monitor_mic_hint">Desligado por padrão: sua voz não volta no áudio do celular. Ligue só para testar a qualidade da sua voz.</string>
 </resources>

@@ -31,12 +31,6 @@ class UdpMicSender(private val host: String, private val port: Int) {
     private var socket = DatagramSocket()
     private val address: InetAddress = InetAddress.getByName(host)
     private var seq: Int = 0
-    // Seq dos heartbeats (correção da Parte 9, fix 8): antes o
-    // heartbeat usava o mesmo contador dos quadros de áudio — cada
-    // heartbeat de 1 s consumia uma seq de áudio e o PC via um
-    // buraco de 1 quadro por segundo, gerando PLC periódico e
-    // contando perda que não existia. Contadores próprios agora.
-    private var hbSeq: Int = 0
     private var timestamp: Int = 0 // em amostras, com wrap (u32)
 
     /**
@@ -79,25 +73,9 @@ class UdpMicSender(private val host: String, private val port: Int) {
     }
 
     fun sendHeartbeat() {
-        val datagram = encodeHeartbeat()
+        val datagram = encode(PKT_HEARTBEAT, ByteArray(0))
         socket.send(DatagramPacket(datagram, datagram.size, address, port))
-        hbSeq = (hbSeq + 1) and 0xFFFF
-    }
-
-    /** Heartbeat com o contador próprio (fix 8): não consome seq
-     * de áudio, então o PC não vê buraco de 1 quadro por segundo. */
-    private fun encodeHeartbeat(): ByteArray {
-        val buf = ByteBuffer.allocate(HEADER_LEN)
-        buf.order(ByteOrder.BIG_ENDIAN)
-        buf.put(PROTOCOL_VERSION)
-        buf.put(PKT_HEARTBEAT)
-        buf.putShort((hbSeq and 0xFFFF).toShort())
-        buf.putInt(timestamp)
-        buf.put(0)
-        buf.put(0)
-        buf.put(0)
-        buf.put(0)
-        return buf.array()
+        seq = (seq + 1) and 0xFFFF
     }
 
     fun close() {

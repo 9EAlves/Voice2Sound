@@ -28,19 +28,6 @@ import java.util.TreeMap
  * a escrita bloqueante travava esta thread de recepção e o eco do
  * heartbeat atrasava junto com a fila — o RTT medido no PC subiu
  * de 3 ms para 765 ms em ~3 min, medindo a fila, não a rede.
- *
- * Correção da Parte 9, fix 11 — vigia do buffer travado: o logcat
- * da 0.9.9 mostrou a reprodução travada por minutos, com a taxa
- * de recepção em ~50 quadros/5 s, todos descartados como
- * atrasados e o PLC congelado. A causa é um beco sem saída do
- * jitter buffer: quando o seq esperado fica à frente do fluxo,
- * todo pacote que chega é descartado como atrasado no pushFrame,
- * antes de entrar no mapa — então o drain nunca vê os pacotes e
- * a ressincronização por salto (> 32) nunca dispara, porque o
- * mapa fica vazio. O vigia conta os descartes seguidos como
- * atrasado e, após 20 (~100 ms de áudio), ressincroniza o
- * esperado para o quadro mais recente e insere ele: o travamento
- * de minutos vira um corte de ~100 ms.
  */
 class UdpAudioReceiver(
     private val listenPort: Int,
@@ -59,10 +46,7 @@ class UdpAudioReceiver(
         private const val FRAME_SAMPLES = 240 // 5 ms a 48 kHz
         private const val FRAME_BYTES_STEREO = FRAME_SAMPLES * 2 * 2 // 960
         private const val FLAG_STEREO: Byte = 0x01
-        private const val TARGET_FRAMES = 8 // ~40 ms (fix 8: era 6, ~30 ms — no Wi-Fi com jitter o buffer curto vivia em PLC/ressincronização, e a música travava e chiava; 40 ms ainda cabe no orçamento de 100 ms por direção)
-        // Descartes seguidos como atrasado até o vigia ressincronizar
-        // (fix 11): ~100 ms de áudio.
-        private const val LATE_STREAK_LIMIT = 20
+        private const val TARGET_FRAMES = 6 // ~30 ms
     }
 
     @Volatile
@@ -77,22 +61,11 @@ class UdpAudioReceiver(
         private set
     @Volatile var lateDrops: Long = 0
         private set
-    // Ressincronizações do vigia (fix 11): quantas vezes o buffer
-    // travado foi destravado para o quadro mais recente.
-    @Volatile var watchdogResyncs: Long = 0
-        private set
 
     private val frames = TreeMap<Int, ShortArray>()
     private var expectedSeq: Int? = null
     private var lastFrame = ShortArray(FRAME_SAMPLES * 2)
     private var consecutivePlc = 0
-    // Descartes seguidos como atrasado (fix 11): se o seq esperado
-    // ficar à frente do fluxo, todo pacote que chega é descartado
-    // como atrasado antes de entrar no mapa — e a ressincronização
-    // do drain (salto > 32) nunca dispara, porque o mapa fica vazio.
-    // Foi assim que a reprodução travou por minutos no teste do
-    // s-mint (rx ~50/5 s, todos atrasados, PLC congelado).
-    private var lateStreak = 0
     // Seq dos heartbeats periódicos deste receiver (o eco de heartbeat
     // da Parte 9 usa a seq do heartbeat recebido do PC, não esta).
     private var hbSeq = 0
@@ -170,7 +143,7 @@ class UdpAudioReceiver(
                     lastHeartbeat = now
                 }
                 if (now - lastLog >= 5000) {
-                    Log.i(TAG, "rx=$received plc=$plcFrames descartados_atraso=$lateDrops ressinc=$watchdogResyncs buffer=${frames.size}")
+                    Log.i(TAG, "rx=$received plc=$plcFrames descartados_atraso=$lateDrops buffer=${frames.size}")
                     lastLog = now
                 }
             }
@@ -220,30 +193,10 @@ class UdpAudioReceiver(
             val diff = seqDiff(seq, expected)
             if (diff < 0) {
                 lateDrops++
-                // Vigia do buffer travado (fix 11): o seq esperado
-                // ficou à frente do fluxo e todo pacote que chega é
-                // descartado como atrasado — o drain nunca vê os
-                // pacotes (não entram no mapa) e a ressincronização
-                // por salto nunca dispara. Após 20 descartes
-                // seguidos, ressincroniza para o quadro mais
-                // recente: o travamento de minutos vira um corte de
-                // ~100 ms. O quadro que chega é o mais novo, então
-                // cai na inserção abaixo e retoma a reprodução.
-                lateStreak++
-                if (lateStreak >= LATE_STREAK_LIMIT) {
-                    Log.w(TAG, "Jitter buffer travado (esperado $expected, chegando $seq): ressincronizando para o quadro mais recente")
-                    frames.clear()
-                    expectedSeq = seq
-                    consecutivePlc = 0
-                    lateStreak = 0
-                    watchdogResyncs++
-                } else {
-                    return
-                }
+                return
             }
             if (diff == 0 && frames.containsKey(seq)) return // duplicado
         }
-        lateStreak = 0
         if (frames.containsKey(seq)) return // duplicado
         frames[seq] = samples
         while (frames.size > TARGET_FRAMES * 2) {
