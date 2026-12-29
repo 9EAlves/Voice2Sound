@@ -1,11 +1,19 @@
 package com.voice2sound.mic
 
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -15,17 +23,40 @@ import androidx.core.content.ContextCompat
 /**
  * Tela mínima da Parte 7: IP/porta do PC, iniciar/parar.
  * Sem UI bonita — só o necessário para testar o M1.
+ *
+ * Parte 9, fix 3 (fone Bluetooth): escolha da saída de áudio
+ * (automático / Bluetooth / alto-falante / fone com fio) e
+ * indicação da saída em uso. A escolha é salva em preferências
+ * e o serviço a aplica na hora, com o app rodando — a tela manda
+ * só o modo novo para o serviço, sem reiniciar captura nem
+ * reprodução.
  */
 class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val REQUEST_RECORD_AUDIO = 1
+        private const val REQUEST_BLUETOOTH_CONNECT = 2
+        // Nome das preferências compartilhadas com o MicService
+        // (tem que ser igual a MicService.PREFS_NAME).
+        private const val PREFS_NAME = "voice2sound"
+        private const val PREF_OUTPUT_MODE = "output_mode"
+        private const val PREF_LAST_OUTPUT = "last_output"
     }
 
     private lateinit var hostInput: EditText
     private lateinit var portInput: EditText
     private lateinit var statusText: TextView
+    private lateinit var outputText: TextView
+    private lateinit var outputSpinner: Spinner
     private var running = false
+
+    /** Recebe do serviço a saída em uso e mostra na tela. */
+    private val outputReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val name = intent?.getStringExtra(MicService.EXTRA_OUTPUT_DEVICE) ?: return
+            outputText.text = "Saída: $name"
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,6 +65,8 @@ class MainActivity : AppCompatActivity() {
         hostInput = findViewById(R.id.input_host)
         portInput = findViewById(R.id.input_port)
         statusText = findViewById(R.id.text_status)
+        outputText = findViewById(R.id.text_output)
+        outputSpinner = findViewById(R.id.spinner_output)
         // Versão visível na tela principal (a partir da Parte 8):
         // o usuário confere na hora se o APK instalado é o novo.
         findViewById<TextView>(R.id.text_version).text = "Versão ${appVersionName()}"
@@ -44,10 +77,55 @@ class MainActivity : AppCompatActivity() {
         // PC com `hostname -I` ou nas configurações de Wi-Fi.
         portInput.setText("4052")
 
+        // Escolha da saída (Parte 9, fix 3): a ordem das opções
+        // tem que ser a mesma das constantes do MicService
+        // (OUTPUT_AUTO=0, BLUETOOTH=1, SPEAKER=2, WIRED=3).
+        val modes = resources.getStringArray(R.array.output_modes)
+        outputSpinner.adapter =
+            ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, modes)
+        outputSpinner.setSelection(outputMode())
+        outputSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?, view: View?, position: Int, id: Long
+            ) {
+                // A largada dispara onItemSelected com o modo salvo:
+                // sem mudança, não há nada a aplicar.
+                if (position == outputMode()) return
+                saveOutputMode(position)
+                if (position == MicService.OUTPUT_BLUETOOTH && !hasBluetoothPermission()) {
+                    requestBluetoothPermission()
+                    return
+                }
+                if (running) sendOutputMode(position)
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        updateOutputText()
+
         toggleButton.setOnClickListener {
             if (running) stopMic() else startMic()
         }
         updateUi()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(
+                outputReceiver,
+                IntentFilter(MicService.ACTION_OUTPUT_CHANGED),
+                Context.RECEIVER_NOT_EXPORTED
+            )
+        } else {
+            registerReceiver(outputReceiver, IntentFilter(MicService.ACTION_OUTPUT_CHANGED))
+        }
+        updateOutputText()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        runCatching { unregisterReceiver(outputReceiver) }
     }
 
     /** Nome da versão do APK (versionName do build.gradle), para
@@ -61,6 +139,46 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun prefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun outputMode(): Int =
+        prefs().getInt(PREF_OUTPUT_MODE, MicService.OUTPUT_AUTO)
+
+    private fun saveOutputMode(mode: Int) {
+        prefs().edit().putInt(PREF_OUTPUT_MODE, mode).apply()
+    }
+
+    private fun updateOutputText() {
+        val last = prefs().getString(PREF_LAST_OUTPUT, null)
+        outputText.text = if (last != null) "Saída: $last" else "Saída: —"
+    }
+
+    private fun hasBluetoothPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        return ContextCompat.checkSelfPermission(
+            this, Manifest.permission.BLUETOOTH_CONNECT
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestBluetoothPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.BLUETOOTH_CONNECT),
+                REQUEST_BLUETOOTH_CONNECT
+            )
+        }
+    }
+
+    /** Manda só o modo novo para o serviço, que re-roteia sem
+     * reiniciar captura nem reprodução. */
+    private fun sendOutputMode(mode: Int) {
+        val intent = Intent(this, MicService::class.java).apply {
+            putExtra(MicService.EXTRA_OUTPUT_MODE, mode)
+        }
+        startForegroundService(intent)
+    }
+
     private fun startMic() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
@@ -72,6 +190,10 @@ class MainActivity : AppCompatActivity() {
             )
             return
         }
+        if (outputMode() == MicService.OUTPUT_BLUETOOTH && !hasBluetoothPermission()) {
+            requestBluetoothPermission()
+            return
+        }
         val host = hostInput.text.toString().trim()
         val port = portInput.text.toString().trim().toIntOrNull()
         if (host.isEmpty() || port == null || port !in 1..65535) {
@@ -81,6 +203,7 @@ class MainActivity : AppCompatActivity() {
         val intent = Intent(this, MicService::class.java).apply {
             putExtra(MicService.EXTRA_HOST, host)
             putExtra(MicService.EXTRA_PORT, port)
+            putExtra(MicService.EXTRA_OUTPUT_MODE, outputMode())
         }
         startForegroundService(intent)
         running = true
@@ -109,12 +232,25 @@ class MainActivity : AppCompatActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQUEST_RECORD_AUDIO &&
-            grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
-        ) {
-            startMic()
-        } else if (requestCode == REQUEST_RECORD_AUDIO) {
-            Toast.makeText(this, "Sem permissão de microfone não dá para testar.", Toast.LENGTH_LONG).show()
+        if (requestCode == REQUEST_RECORD_AUDIO) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                startMic()
+            } else {
+                Toast.makeText(this, "Sem permissão de microfone não dá para testar.", Toast.LENGTH_LONG).show()
+            }
+        } else if (requestCode == REQUEST_BLUETOOTH_CONNECT) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                // Com a permissão, o modo Bluetooth passa a valer:
+                // se o serviço já roda, re-roteia na hora; se não,
+                // vale no próximo Iniciar.
+                if (running) sendOutputMode(outputMode())
+            } else {
+                Toast.makeText(
+                    this,
+                    "Sem a permissão de Bluetooth o app usa o alto-falante.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 }

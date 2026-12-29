@@ -2,7 +2,7 @@
 
 Alvo de teste: **Samsung Galaxy M23 5G (SM-M236B/DS), Android 14, One UI 6.1**.
 PC: Linux Mint 22.3, PipeWire 1.0.5, dispositivos virtuais da Parte 1 já criados.
-App versão **0.9.2** (a tela principal mostra "Versão 0.9.2").
+App versão **0.9.3** (a tela principal mostra "Versão 0.9.3").
 
 ## O que a Parte 9 faz
 
@@ -178,6 +178,49 @@ Wi-Fi do celular por ~10 s e ligue de novo — o áudio tem que
 voltar sozinho nos dois sentidos, sem tocar no app, e a sessão
 tem que voltar a `Alive` com `reconexões=1`.
 
+## Fone Bluetooth no celular (0.9.3)
+
+Motivo: com música tocando no alto-falante, o microfone capta o
+som, dá retorno e a voz fica difícil de entender. No fone
+Bluetooth o som não sai pelo alto-falante, então o retorno some.
+
+- **Perfil HFP, não A2DP.** Microfone + alto-falante ao mesmo
+  tempo forçam o perfil HFP (mãos-livres): som de chamada, mono
+  e banda de voz. O A2DP é som de alta qualidade só para ouvir,
+  sem microfone — com ele o microfone do celular continuaria
+  captando o ambiente. Por isso o app escolhe o dispositivo
+  `TYPE_BLUETOOTH_SCO` (HFP) via `setCommunicationDevice`
+  (API 31+), com fallback para `startBluetoothSco()` nos
+  aparelhos em que o `setCommunicationDevice` devolve false, e
+  para os métodos antigos abaixo da API 31. Consequência honesta:
+  a música no fone Bluetooth vai soar como numa chamada, não
+  como num fone de música — é o preço de falar e ouvir ao mesmo
+  tempo sem eco. Para ouvir música com qualidade, use o fone com
+  fio ou o alto-falante (com o retorno que eles têm).
+- **Escolha na tela.** O seletor "Saída de áudio" tem
+  Automático (fone com fio, USB, Bluetooth, alto-falante, nessa
+  ordem), Bluetooth (fone), Alto-falante e Fone com fio. A escolha
+  é salva e vale na hora, com o app rodando — a tela manda só o
+  modo novo para o serviço, sem reiniciar captura nem reprodução.
+  A tela mostra a saída em uso ("Saída: Bluetooth (fone)" etc.).
+  Sem fone Bluetooth conectado, o modo Bluetooth cai para o
+  alto-falante e avisa no log.
+- **Troca sozinha.** Conectar/desconectar o fone com o app
+  rodando re-roteia pelo `AudioDeviceCallback`, como já fazia o
+  fone com fio. Se o Bluetooth cair no meio, a saída volta para
+  o alto-falante sem travar. Ao parar, o SCO é desligado e o modo
+  volta a `MODE_NORMAL`.
+- **Permissão.** Escolher Bluetooth pede a permissão
+  `BLUETOOTH_CONNECT` em tempo de execução (Android 12+); sem
+  ela, o app usa o alto-falante. A permissão de microfone continua
+  pedida no Iniciar, como antes.
+
+O que conferir no teste: pareie o fone, escolha "Bluetooth
+(fone)" no app e confira que o som sai no fone e o microfone do
+fone capta a voz (fale a 30 cm do fone); com música tocando, não
+pode haver retorno; desconecte o fone com o app rodando — a saída
+tem que voltar sozinha para o alto-falante.
+
 ## 1. Preparar o PC (s-mint)
 
 ```bash
@@ -225,9 +268,12 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 No celular (Galaxy M23 5G, Android 14):
-1. Abra o app **Voice2Sound Mic** e confira **"Versão 0.9.2"** na tela.
+1. Abra o app **Voice2Sound Mic** e confira **"Versão 0.9.3"** na tela.
 2. Digite o IP do PC e a porta `4052`.
-3. Toque em **Iniciar** e permita o microfone quando pedir.
+3. Toque em **Iniciar** e permita o microfone quando pedir. Para usar
+   o fone Bluetooth, pareie o fone antes, escolha "Bluetooth (fone)"
+   no seletor "Saída de áudio" e permita o Bluetooth quando pedir —
+   o som sai no fone e o microfone do fone capta a voz.
 4. Toque música/vídeo no PC com a saída em Voice2Sound-Speaker:
    o som deve sair no **alto-falante do celular** (viva-voz, canal
    de voz), sem apito, com ou sem música tocando.
@@ -244,9 +290,10 @@ No celular (Galaxy M23 5G, Android 14):
    `rtt` foi de 3 ms a 765 ms em 3 min). Se `rtt` estiver alto,
    confira o Wi-Fi antes de culpar o app.
 3. **Roteamento:** com o app rodando, conecte e desconecte o fone
-   com fio: a saída tem que trocar sozinha (o log do celular mostra
-   a troca). Ao iniciar, a saída já tem que estar no dispositivo
-   certo, sem troca manual.
+   com fio e o fone Bluetooth: a saída tem que trocar sozinha (o
+   log do celular mostra a troca, e a tela mostra a saída em uso).
+   Ao iniciar, a saída já tem que estar no dispositivo certo, sem
+   troca manual.
 3. **Reconexão:** com tudo rodando, desligue o Wi-Fi do celular
    por ~10 s e ligue de novo. O log deve mostrar
    `Sessão UDP: Alive -> Down` e depois `Down -> Alive` com
@@ -283,6 +330,4 @@ s-mint; aqui foram rodados `cargo check --tests` (0 warnings) e
   sozinho ao abrir o app) — feature futura pedida pelo Eduardo.
 - Controle do microfone (mudo/ganho) — feature futura pedida pelo
   Eduardo.
-- Fone Bluetooth no celular — feature futura; hoje o áudio sai no
-  alto-falante/fone com fio do celular.
 - UI do PC (Parte 10) e Windows (Parte 11).

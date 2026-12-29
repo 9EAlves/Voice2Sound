@@ -60,6 +60,15 @@ import androidx.core.app.NotificationCompat
  * re-roteia quando um dispositivo é conectado ou desconectado. Ao
  * parar, o modo volta a MODE_NORMAL e o dispositivo é liberado.
  *
+ * Parte 9, fix 3 (fone Bluetooth): a saída pode ser escolhida na
+ * tela do app (automático / Bluetooth / alto-falante / fone com
+ * fio), salva em preferências. Bluetooth usa o perfil HFP
+ * (TYPE_BLUETOOTH_SCO): som de chamada, mono e banda de voz, mas
+ * sem retorno, porque o som não sai pelo alto-falante — o A2DP é
+ * som de alta qualidade só para ouvir, sem microfone, e não serve
+ * para falar e ouvir ao mesmo tempo. A tela mostra a saída em uso
+ * (broadcast ACTION_OUTPUT_CHANGED).
+ *
  * O foreground service (tipos microphone + mediaPlayback) e o
  * WakeLock parcial (Parte 9) mantêm captura e reprodução com a
  * tela apagada, dentro das regras de segundo plano do Android.
@@ -96,6 +105,19 @@ class MicService : Service() {
         private const val PREFS_NAME = "voice2sound"
         private const val PREF_HOST = "pc_host"
         private const val PREF_PORT = "pc_port"
+        // Saída de áudio (Parte 9, fix 3 — fone Bluetooth): modo
+        // escolhido na tela do app, salvo para sobreviver ao
+        // restart do serviço. 0 = automático, 1 = Bluetooth,
+        // 2 = alto-falante, 3 = fone com fio.
+        const val EXTRA_OUTPUT_MODE = "output_mode"
+        const val ACTION_OUTPUT_CHANGED = "com.voice2sound.mic.OUTPUT_CHANGED"
+        const val EXTRA_OUTPUT_DEVICE = "output_device"
+        const val OUTPUT_AUTO = 0
+        const val OUTPUT_BLUETOOTH = 1
+        const val OUTPUT_SPEAKER = 2
+        const val OUTPUT_WIRED = 3
+        private const val PREF_OUTPUT_MODE = "output_mode"
+        private const val PREF_LAST_OUTPUT = "last_output"
     }
 
     @Volatile
@@ -110,6 +132,9 @@ class MicService : Service() {
     // modo comunicação + dispositivo explícito (ver routeAudioOutput).
     private var audioManager: AudioManager? = null
     private var deviceCallback: AudioDeviceCallback? = null
+    // Modo de saída escolhido pelo usuário (ver routeAudioOutput).
+    @Volatile
+    private var outputMode = OUTPUT_AUTO
     // Quadros descartados porque o AudioTrack estava cheio (escrita
     // não-bloqueante; adaptação de taxa — ver playbackLoop).
     @Volatile private var playbackDroppedFrames: Long = 0
@@ -136,9 +161,20 @@ class MicService : Service() {
             ?: return START_NOT_STICKY
         val port = if (intent != null) intent.getIntExtra(EXTRA_PORT, 4052)
             else prefs.getInt(PREF_PORT, 4052)
-        prefs.edit().putString(PREF_HOST, host).putInt(PREF_PORT, port).apply()
+        // Modo de saída (Parte 9, fix 3): a tela do app pode mandar
+        // só a troca de modo (sem host/porta) com o serviço já
+        // rodando; nesse caso só re-roteia, sem reiniciar os loops.
+        val mode = if (intent != null && intent.hasExtra(EXTRA_OUTPUT_MODE))
+            intent.getIntExtra(EXTRA_OUTPUT_MODE, OUTPUT_AUTO)
+        else prefs.getInt(PREF_OUTPUT_MODE, OUTPUT_AUTO)
+        outputMode = mode
+        prefs.edit().putString(PREF_HOST, host).putInt(PREF_PORT, port)
+            .putInt(PREF_OUTPUT_MODE, mode).apply()
         startForeground(NOTIFICATION_ID, buildNotification(host, port))
-        if (running) return START_STICKY
+        if (running) {
+            routeAudioOutput()
+            return START_STICKY
+        }
         running = true
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = powerManager.newWakeLock(
@@ -208,6 +244,13 @@ class MicService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 deviceCallback?.let { am.unregisterAudioDeviceCallback(it) }
             }
+            // Se o SCO Bluetooth foi ativado (ver routeAudioOutput),
+            // desliga ao parar para o fone voltar ao normal.
+            @Suppress("DEPRECATION")
+            runCatching {
+                am.stopBluetoothSco()
+                am.isBluetoothScoOn = false
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 am.clearCommunicationDevice()
             } else {
@@ -221,41 +264,123 @@ class MicService : Service() {
     }
 
     /**
-     * Escolhe o dispositivo de saída, nesta ordem: fone com fio com
-     * microfone, fone USB, Bluetooth (SCO) e, por último, o
-     * alto-falante embutido (viva-voz). Com fone, o microfone do
-     * fone capta e o eco acústico é mínimo; no alto-falante, o AEC
-     * do caminho de voz cancela o som que volta ao microfone.
-     * Fone sem microfone não aparece como dispositivo de comunicação:
-     * nesse caso a saída vai para o alto-falante e o microfone do
-     * celular continua captando.
+     * Escolhe o dispositivo de saída (Parte 9, fix 3 — fone
+     * Bluetooth).
+     *
+     * Perfil Bluetooth: microfone + alto-falante ao mesmo tempo
+     * forçam o perfil HFP (mãos-livres) — é o perfil de chamada,
+     * mono e banda de voz, mas sem retorno, porque o som não sai
+     * pelo alto-falante do celular. O A2DP é som de alta qualidade
+     * só para ouvir, sem microfone, e não serve aqui: pelo A2DP o
+     * fone não devolve microfone, e o microfone do celular
+     * continuaria captando o ambiente. Por isso o dispositivo de
+     * comunicação escolhido é sempre o TYPE_BLUETOOTH_SCO (HFP),
+     * nunca o A2DP — a música vai soar como numa chamada, não
+     * como num fone de música. É o preço de falar e ouvir ao
+     * mesmo tempo sem eco.
+     *
+     * Modos (escolha na tela do app, salva em preferências):
+     * automático (fone com fio, USB, Bluetooth, alto-falante),
+     * Bluetooth (SCO; sem fone conectado, cai para o
+     * alto-falante e avisa no log), alto-falante (viva-voz) e
+     * fone com fio (com fio ou USB; sem ele, alto-falante).
+     * Conectar/desconectar com o app rodando re-roteia sozinho
+     * pelo AudioDeviceCallback; se o Bluetooth cair no meio, a
+     * saída volta para o alto-falante sem travar.
      */
     private fun routeAudioOutput() {
         val am = audioManager ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val devices = am.availableCommunicationDevices
-            val preferred = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
-                ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
-                ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
-                ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            val preferred: AudioDeviceInfo? = when (outputMode) {
+                OUTPUT_BLUETOOTH -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                OUTPUT_SPEAKER -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                OUTPUT_WIRED -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
+                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
+                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                else -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
+                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
+                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            }
             if (preferred != null) {
+                if (outputMode == OUTPUT_BLUETOOTH && preferred.type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                    Log.w(TAG, "Modo Bluetooth escolhido mas nenhum fone Bluetooth conectado; usando ${deviceName(preferred)}")
+                }
                 val ok = am.setCommunicationDevice(preferred)
-                Log.i(TAG, "Saída de áudio: ${deviceName(preferred)} (setCommunicationDevice=$ok)")
+                Log.i(TAG, "Saída de áudio: ${deviceName(preferred)} (modo=$outputMode, setCommunicationDevice=$ok)")
+                if (!ok && preferred.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                    // Alguns aparelhos só ativam o SCO quando o app
+                    // pede explicitamente; o callback de dispositivos
+                    // re-roteia quando o SCO aparece.
+                    startBluetoothScoFallback(am)
+                }
+                announceOutput(deviceName(preferred))
             } else {
                 Log.w(TAG, "Nenhum dispositivo de comunicação disponível; mantendo a rota atual")
             }
         } else {
+            // API < 31: sem setCommunicationDevice; SCO e viva-voz
+            // pelos métodos antigos.
             @Suppress("DEPRECATION")
-            am.isSpeakerphoneOn = true
-            Log.i(TAG, "Saída de áudio: alto-falante (setSpeakerphoneOn, API < 31)")
+            when (outputMode) {
+                OUTPUT_BLUETOOTH -> {
+                    am.startBluetoothSco()
+                    am.isBluetoothScoOn = true
+                    Log.i(TAG, "Saída de áudio: Bluetooth (SCO, API < 31)")
+                    announceOutput("Bluetooth (fone)")
+                }
+                OUTPUT_WIRED -> {
+                    am.isSpeakerphoneOn = false
+                    Log.i(TAG, "Saída de áudio: fone com fio (API < 31)")
+                    announceOutput("fone com fio")
+                }
+                OUTPUT_SPEAKER -> {
+                    am.isSpeakerphoneOn = true
+                    Log.i(TAG, "Saída de áudio: alto-falante (API < 31)")
+                    announceOutput("alto-falante")
+                }
+                else -> {
+                    am.isSpeakerphoneOn = true
+                    Log.i(TAG, "Saída de áudio: alto-falante (API < 31)")
+                    announceOutput("alto-falante")
+                }
+            }
         }
+    }
+
+    /**
+     * Fallback do SCO Bluetooth: pede o SCO explicitamente quando
+     * o setCommunicationDevice devolveu false. O SCO leva até
+     * alguns segundos para conectar; o AudioDeviceCallback
+     * re-roteia quando ele aparece em availableCommunicationDevices.
+     */
+    @Suppress("DEPRECATION")
+    private fun startBluetoothScoFallback(am: AudioManager) {
+        runCatching {
+            am.startBluetoothSco()
+            am.isBluetoothScoOn = true
+            Log.i(TAG, "SCO Bluetooth solicitado (fallback após setCommunicationDevice=false)")
+        }
+    }
+
+    /** Avisa a tela do app qual saída está em uso (e salva a
+     * última, para a tela mostrar ao reabrir). */
+    private fun announceOutput(name: String) {
+        runCatching {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putString(PREF_LAST_OUTPUT, name).apply()
+        }
+        sendBroadcast(Intent(ACTION_OUTPUT_CHANGED).putExtra(EXTRA_OUTPUT_DEVICE, name))
     }
 
     private fun deviceName(device: AudioDeviceInfo): String {
         val type = when (device.type) {
             AudioDeviceInfo.TYPE_WIRED_HEADSET -> "fone com fio"
             AudioDeviceInfo.TYPE_USB_HEADSET -> "fone USB"
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth (fone)"
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth (A2DP)"
             AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "alto-falante"
             else -> "tipo ${device.type}"
         }
