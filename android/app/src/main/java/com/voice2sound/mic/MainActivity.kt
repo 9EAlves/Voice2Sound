@@ -65,6 +65,8 @@ class MainActivity : AppCompatActivity() {
         private const val PREF_DIAG_ROUTE = "diag_route"
         private const val PREF_DIAG_MODE = "diag_mode"
         private const val PREF_DIAG_TS = "diag_ts"
+        // Aviso do microfone (fix 11): igual à do MicService.
+        private const val PREF_DIAG_WARNING = "diag_aviso"
     }
 
     private lateinit var hostInput: EditText
@@ -100,7 +102,8 @@ class MainActivity : AppCompatActivity() {
      * microfone está captando, sem logcat. RMS ~0 falando = a
      * captura está morta; RMS alto sem falar = vazamento. O campo
      * "travado" mostra sempre "não" desde o fix 9 (a trava do
-     * microfone foi removida). */
+     * microfone foi removida). Fix 11: o aviso (ex.: microfone do
+     * fone sem som — usando o do celular) aparece junto. */
     private val micDiagReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             intent ?: return
@@ -108,12 +111,19 @@ class MainActivity : AppCompatActivity() {
             val route = intent.getStringExtra(MicService.EXTRA_DIAG_ROUTE) ?: "?"
             val gated = intent.getBooleanExtra(MicService.EXTRA_DIAG_GATED, false)
             val mode = intent.getStringExtra(MicService.EXTRA_DIAG_MODE) ?: "?"
-            Log.d("Voice2SoundMic", "diag recebido: rms=$rms rota=$route modo=$mode")
-            micDiagText.text =
-                "Mic: RMS %.4f · rota: %s · travado: %s · modo: %s".format(
-                    rms, route, if (gated) "sim" else "não", mode
-                )
+            val warning = intent.getStringExtra(MicService.EXTRA_DIAG_WARNING) ?: ""
+            Log.d("Voice2SoundMic", "diag recebido: rms=$rms rota=$route modo=$mode aviso=$warning")
+            micDiagText.text = micDiagLine(rms, route, gated, mode, warning)
         }
+    }
+
+    /** Linha do diagnóstico do microfone (fix 11): o aviso (ex.:
+     * microfone do fone sem som) aparece junto com o RMS. */
+    private fun micDiagLine(rms: Float, route: String, gated: Boolean, mode: String, warning: String): String {
+        val base = "Mic: RMS %.4f · rota: %s · travado: %s · modo: %s".format(
+            rms, route, if (gated) "sim" else "não", mode
+        )
+        return if (warning.isEmpty()) base else "$base\n$warning"
     }
 
     /** Mostra o RMS medido no celular (fix 10): lê o último
@@ -126,8 +136,8 @@ class MainActivity : AppCompatActivity() {
         val rms = prefs.getFloat(PREF_DIAG_RMS, 0f)
         val route = prefs.getString(PREF_DIAG_ROUTE, "?") ?: "?"
         val mode = prefs.getString(PREF_DIAG_MODE, "?") ?: "?"
-        micDiagText.text =
-            "Mic: RMS %.4f · rota: %s · travado: não · modo: %s".format(rms, route, mode)
+        val warning = prefs.getString(PREF_DIAG_WARNING, "") ?: ""
+        micDiagText.text = micDiagLine(rms, route, false, mode, warning)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

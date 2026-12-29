@@ -136,6 +136,26 @@ import androidx.core.app.NotificationCompat
  * envios; o broadcast do diagnóstico agora é explícito e o valor fica salvo em
  * preferências, para a tela mostrar o RMS real sem depender do broadcast chegar.
  *
+ * Parte 9, fix 11 (o logcat da 0.9.9 provou onde a voz se perde): (1) no modo
+ * de música a captura funciona, mas a voz chega muito baixa (~0.025 RMS com o
+ * celular longe da boca, sem AGC na fonte MIC) e some sob a música — agora há
+ * um AGC de software (2x a 8x, com limitador no pico) em todos os modos. (2)
+ * Nos modos de voz o nível desaba para ~0.003–0.005 mesmo com ducking em 1.00
+ * e reprodução em zero: o AEC suprime a voz sem nada para cancelar — agora o
+ * AEC só fica ligado com o microfone embutido E reprodução audível; com o
+ * microfone no fone, ou sem som para cancelar, ele fica desligado. (3) O
+ * microfone do fone Bluetooth (QCY-T13 ANC, no ouvido) entrega ~0.0004 — o
+ * canal SCO não entrega áudio: com a rota no fone e o RMS abaixo de 0.001 por
+ * mais de 2 s, o SCO é reaberto uma vez (e a captura recriada); se continuar
+ * mudo, a captura volta para o microfone embutido e a tela avisa. (4) A
+ * reprodução travava por minutos com a taxa de recepção em ~50 quadros/5 s,
+ * todos descartados como atrasados e o PLC congelado: o jitter buffer ficava
+ * travado com o seq esperado à frente do fluxo e os pacotes que revelariam o
+ * salto eram descartados antes de entrar no mapa — agora um vigia ressincroniza
+ * para o quadro mais recente após 20 descartes seguidos como atrasado (ver
+ * UdpAudioReceiver). O diagnóstico de 1 s ganhou os campos aec, agc, sco e o
+ * aviso, e a tela mostra o aviso junto com o RMS.
+ *
  * O foreground service (tipos microphone + mediaPlayback) e o
  * WakeLock parcial (Parte 9) mantêm captura e reprodução com a
  * tela apagada, dentro das regras de segundo plano do Android.
@@ -202,6 +222,41 @@ class MicService : Service() {
         private const val PREF_DIAG_ROUTE = "diag_route"
         private const val PREF_DIAG_MODE = "diag_mode"
         private const val PREF_DIAG_TS = "diag_ts"
+        // Aviso do microfone (fix 11): ex. "microfone do fone sem
+        // som — usando o do celular". Vai no diagnóstico (broadcast
+        // + preferências) e a tela mostra junto com o RMS.
+        const val EXTRA_DIAG_WARNING = "diag_aviso"
+        private const val PREF_DIAG_WARNING = "diag_aviso"
+        // Ganho automático da captura (fix 11): o logcat da 0.9.9
+        // provou que a voz chega muito baixa em TODOS os modos —
+        // ~0.025 no modo música (celular longe da boca, sem AGC na
+        // fonte MIC) e ~0.005 nos modos de voz. O AGC de software
+        // levanta o nível devagar até a voz ficar audível, com
+        // limitador rápido no pico para não clipar. Multiplicador
+        // sobre o MIC_GAIN (2x): total de 2x a 8x.
+        private const val AGC_MAX = 4.0f
+        private const val AGC_TARGET_LOW = 0.03f
+        private const val AGC_TARGET_HIGH = 0.12f
+        private const val AGC_PEAK_LIMIT = 0.85f
+        // Microfone do fone Bluetooth mudo (fix 11): o logcat da
+        // 0.9.9 provou que a rota do fone (QCY-T13 ANC, no ouvido)
+        // entrega rmsCru ~0.0003–0.0005 — silêncio quase total,
+        // 50 a 100x abaixo do microfone embutido. Abaixo deste RMS
+        // por mais de 2 s, o SCO é reaberto uma vez; se continuar
+        // mudo, a captura volta para o microfone embutido.
+        private const val BT_SILENT_RMS = 0.001f
+        private const val BT_SILENT_MS = 2000L
+        private const val SCO_REOPEN_COOLDOWN_MS = 10000L
+        // AEC só quando faz falta (fix 11): o logcat da 0.9.9
+        // provou que nos modos de voz o nível desaba para
+        // ~0.003–0.005 mesmo com ducking em 1.00 e reprodução em
+        // zero — o cancelador de eco (e o processamento do HAL no
+        // caminho VOICE_COMMUNICATION) suprime a voz mesmo sem
+        // nada para cancelar. O AEC só fica ligado com o
+        // microfone embutido E reprodução audível (acima deste
+        // nível); sem som para cancelar, ou com o microfone no
+        // fone, ele fica desligado e a voz passa inteira.
+        private const val AEC_PLAYBACK_THRESHOLD = 0.01f
         // Diagnóstico do microfone (Parte 9, fix 8): a tela do app
         // mostra ao vivo se o microfone está captando (RMS), a rota,
         // se está travado e o modo — sem precisar de logcat. O
@@ -263,6 +318,25 @@ class MicService : Service() {
     // mostra qual fonte o AudioRecord usa de fato. -1 = nenhuma
     // inicializou.
     @Volatile private var captureSource: Int = -1
+    // Ganho automático da captura (fix 11): multiplicador sobre o
+    // MIC_GAIN, adaptado devagar pelo nível medido. Sobrevive à
+    // recriação do AudioRecord (não recomeça do zero a cada
+    // troca de rota). O nível lento é a média do RMS cru.
+    @Volatile private var agcGain = 1.0f
+    @Volatile private var agcSlowRms = 0f
+    // Microfone do fone Bluetooth mudo (fix 11): 0 = normal,
+    // 1 = SCO reaberto uma vez, 2 = fallback para o microfone
+    // embutido ativo. Sobrevive à recriação do AudioRecord, para
+    // não reabrir o SCO em loop. Volta a 0 quando a rota sai do
+    // fone Bluetooth (ou o microfone do fone volta a captar).
+    @Volatile private var btMicState = 0
+    @Volatile private var btSilentSince: Long? = null
+    @Volatile private var lastScoReopenAt = 0L
+    @Volatile private var lastFallbackApplyAt = 0L
+    // Aviso atual do microfone na tela (fix 11): vazio = sem aviso.
+    @Volatile private var micWarning: String? = null
+    // Estado pedido do AEC (fix 11): null = ainda sem decidir.
+    @Volatile private var aecEnabledNow: Boolean? = null
     // Monitoramento do microfone (Parte 9, fix 5): "Ouvir minha
     // voz" — ligado na tela do app, desligado por padrão. O último
     // quadro do microfone (mono, 240 amostras, já com ganho) fica
@@ -569,6 +643,78 @@ class MicService : Service() {
         }
     }
 
+    /** Estado do SCO Bluetooth (fix 11): null = sem AudioManager. */
+    private fun isScoOn(): Boolean? {
+        val am = audioManager ?: return null
+        @Suppress("DEPRECATION")
+        return runCatching { am.isBluetoothScoOn }.getOrNull()
+    }
+
+    /** Registra o estado do SCO no log (fix 11): ligado, e se o
+     * dispositivo SCO está entre os dispositivos de comunicação
+     * disponíveis. É a prova de que o SCO existe mas não entrega
+     * áudio, ou de que ele nem chegou a ligar. */
+    private fun logScoState(context: String) {
+        val am = audioManager
+        val scoOn = isScoOn()
+        val scoAvailable = if (am != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                am.availableCommunicationDevices.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            }.getOrNull()
+        } else null
+        Log.w(TAG, "$context (SCO ligado=$scoOn, SCO disponível=$scoAvailable)")
+    }
+
+    /**
+     * Reabre o SCO Bluetooth (fix 11): o microfone do fone estava
+     * mudo com o fone no ouvido — o canal SCO existe mas não
+     * entrega áudio. Desliga o SCO e re-roteia a saída (que pede
+     * o SCO de novo). O loop de captura recria o AudioRecord no
+     * SCO novo. Só uma tentativa por episódio (ver btMicState);
+     * se continuar mudo, cai o fallback para o microfone embutido.
+     */
+    private fun reopenSco(): Boolean {
+        val am = audioManager ?: return false
+        logScoState("Microfone do fone Bluetooth sem som; reabrindo o SCO")
+        runCatching {
+            @Suppress("DEPRECATION")
+            am.stopBluetoothSco()
+            @Suppress("DEPRECATION")
+            am.isBluetoothScoOn = false
+        }
+        routeAudioOutput()
+        return true
+    }
+
+    /**
+     * Fallback para o microfone embutido (fix 11): quando o
+     * microfone do fone Bluetooth fica mudo mesmo após reabrir o
+     * SCO, a captura passa para o microfone embutido do celular
+     * (setPreferredDevice) e a tela avisa. Devolve true se o
+     * dispositivo foi aplicado. É condicional ao silêncio medido
+     * — diferente do fix 9, que forçava o embutido sempre e
+     * quebrava quem queria o microfone do fone.
+     */
+    private fun fallbackToBuiltinMic(record: AudioRecord): Boolean {
+        val am = audioManager ?: return false
+        val builtin = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+            } else null
+        }.getOrNull()
+        if (builtin == null) {
+            Log.w(TAG, "Fallback do microfone: microfone embutido não encontrado nos dispositivos de entrada")
+            return false
+        }
+        val ok = runCatching { record.setPreferredDevice(builtin) }.getOrDefault(false)
+        logScoState("Microfone do fone Bluetooth sem som — usando o do celular (setPreferredDevice=$ok)")
+        if (ok) {
+            micWarning = "microfone do fone sem som — usando o do celular"
+        }
+        return ok
+    }
+
     /** Avisa a tela do app qual saída está em uso (e salva a
      * última, para a tela mostrar ao reabrir). */
     private fun announceOutput(name: String) {
@@ -796,7 +942,7 @@ class MicService : Service() {
                         checkPlaybackRoute(track, music)
                         val now = System.currentTimeMillis()
                         if (now - lastLog >= 5000) {
-                            Log.i(TAG, "reprodução: rx=${receiver.received} plc=${receiver.plcFrames} descartados_atraso=${receiver.lateDrops} descartados_track=$playbackDroppedFrames")
+                            Log.i(TAG, "reprodução: rx=${receiver.received} plc=${receiver.plcFrames} descartados_atraso=${receiver.lateDrops} descartados_track=$playbackDroppedFrames ressinc=${receiver.watchdogResyncs}")
                             lastLog = now
                         }
                     }
@@ -941,10 +1087,16 @@ class MicService : Service() {
                     val sessionId = record.audioSessionId
                     aec = AcousticEchoCanceler.create(sessionId)
                     if (aec != null) {
+                        // Fix 11: começa ligado, mas o loop de
+                        // captura desliga quando não faz falta (sem
+                        // reprodução audível ou com o microfone no
+                        // fone) — ver o bloco de diagnóstico de 1 s.
                         runCatching { aec.enabled = true }
+                        aecEnabledNow = runCatching { aec.enabled }.getOrNull()
                         Log.i(TAG, "Cancelador de eco: disponível, enabled=${aec.enabled}")
                     } else {
                         Log.w(TAG, "Cancelador de eco: não disponível neste aparelho")
+                        aecEnabledNow = null
                     }
                     ns = NoiseSuppressor.create(sessionId)
                     if (ns != null) {
@@ -992,21 +1144,97 @@ class MicService : Service() {
                             val routedCap = runCatching { record.routedDevice }.getOrNull()
                             val routeName = routeTypeName(routedCap?.type)
                             val capName = routedCap?.productName?.toString() ?: "?"
+                            val capType = routedCap?.type
+                            val scoOn = isScoOn()
+                            // Fix 11 — AEC só quando faz falta (só
+                            // nos modos de voz): com o microfone
+                            // embutido E reprodução audível, o AEC
+                            // segura o eco do alto-falante; sem som
+                            // para cancelar, ou com o microfone no
+                            // fone, ele fica desligado e a voz passa
+                            // inteira. O logcat da 0.9.9 provou que
+                            // o AEC suprimia a voz (~0.005) mesmo
+                            // com ducking em 1.00 e reprodução em
+                            // zero.
+                            if (!music && aec != null && capType != null) {
+                                val aecNeeded = capType == AudioDeviceInfo.TYPE_BUILTIN_MIC
+                                    && playbackLevel > AEC_PLAYBACK_THRESHOLD
+                                if (aecNeeded != aecEnabledNow) {
+                                    runCatching { aec.enabled = aecNeeded }
+                                    aecEnabledNow = runCatching { aec.enabled }.getOrNull()
+                                    Log.i(TAG, "Cancelador de eco ${if (aecNeeded) "ligado" else "desligado"} (rotaCap=$routeName, nívelRepr=${"%.4f".format(playbackLevel)})")
+                                }
+                            }
+                            // Fix 11 — microfone do fone Bluetooth
+                            // mudo (só nos modos de voz; no modo de
+                            // música a captura nunca usa o fone). O
+                            // logcat da 0.9.9 provou rmsCru ~0.0003
+                            // com o fone no ouvido: o canal SCO não
+                            // entrega áudio. Primeiro reabre o SCO
+                            // uma vez (e recria a captura no SCO
+                            // novo); se continuar mudo, a captura
+                            // volta para o microfone embutido e a
+                            // tela avisa.
+                            if (!music && capType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                                if (captureRms < BT_SILENT_RMS) {
+                                    if (btSilentSince == null) btSilentSince = diagNow
+                                    else if (diagNow - btSilentSince!! >= BT_SILENT_MS) {
+                                        if (btMicState == 0 && diagNow - lastScoReopenAt >= SCO_REOPEN_COOLDOWN_MS) {
+                                            micWarning = "microfone do fone sem som — tentando reabrir o SCO…"
+                                            lastScoReopenAt = diagNow
+                                            btMicState = 1
+                                            btSilentSince = diagNow
+                                            if (reopenSco()) recordDead = true
+                                        } else if (btMicState == 1) {
+                                            if (fallbackToBuiltinMic(record)) {
+                                                btMicState = 2
+                                                lastFallbackApplyAt = diagNow
+                                            } else {
+                                                // Sem microfone embutido para voltar: tenta o SCO de novo depois do intervalo.
+                                                btMicState = 0
+                                                btSilentSince = diagNow
+                                            }
+                                        } else if (btMicState == 2 && diagNow - lastFallbackApplyAt >= SCO_REOPEN_COOLDOWN_MS) {
+                                            // O fallback não pegou (a rota continua no fone): reaplica.
+                                            if (fallbackToBuiltinMic(record)) lastFallbackApplyAt = diagNow
+                                        }
+                                    }
+                                } else {
+                                    btSilentSince = null
+                                    if (btMicState == 1) {
+                                        // O fone voltou a captar após a reabertura do SCO.
+                                        btMicState = 0
+                                        micWarning = null
+                                    }
+                                }
+                            } else if (capType != null) {
+                                // Rota fora do fone Bluetooth.
+                                if (btMicState == 2 && capType == AudioDeviceInfo.TYPE_BUILTIN_MIC) {
+                                    // Fallback ativo e funcionando: mantém o aviso.
+                                } else {
+                                    btMicState = 0
+                                    btSilentSince = null
+                                    micWarning = null
+                                }
+                            }
+                            val warning = micWarning
                             sendBroadcast(Intent(ACTION_MIC_DIAG)
                                 .setPackage(packageName)
                                 .putExtra(EXTRA_DIAG_RMS, captureRms)
                                 .putExtra(EXTRA_DIAG_ROUTE, routeName)
                                 .putExtra(EXTRA_DIAG_GATED, false)
-                                .putExtra(EXTRA_DIAG_MODE, outputModeName()))
+                                .putExtra(EXTRA_DIAG_MODE, outputModeName())
+                                .putExtra(EXTRA_DIAG_WARNING, warning ?: ""))
                             runCatching {
                                 getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                                     .putFloat(PREF_DIAG_RMS, captureRms)
                                     .putString(PREF_DIAG_ROUTE, routeName)
                                     .putString(PREF_DIAG_MODE, outputModeName())
+                                    .putString(PREF_DIAG_WARNING, warning ?: "")
                                     .putLong(PREF_DIAG_TS, diagNow)
                                     .apply()
                             }
-                            Log.i(TAG, "diag mic 1s: fonte=${audioSourceName(captureSource)} state=${record.state} recState=${record.recordingState} read=$diagLastRead quadros=$diagFrames silêncio=$diagSilentFrames rmsCru=${"%.4f".format(lastRawRms)} picoCru=${"%.4f".format(lastRawPeak)} rmsGanho=${"%.4f".format(lastGainRms)} ganho=${"%.2f".format(lastGain)} duck=${"%.2f".format(lastDuck)} nívelRepr=${"%.4f".format(playbackLevel)} rotaCap=$routeName ($capName) enviosFalhados=$sendFailures")
+                            Log.i(TAG, "diag mic 1s: fonte=${audioSourceName(captureSource)} state=${record.state} recState=${record.recordingState} read=$diagLastRead quadros=$diagFrames silêncio=$diagSilentFrames rmsCru=${"%.4f".format(lastRawRms)} picoCru=${"%.4f".format(lastRawPeak)} rmsGanho=${"%.4f".format(lastGainRms)} ganho=${"%.2f".format(lastGain)} agc=${"%.2f".format(agcGain)} duck=${"%.2f".format(lastDuck)} aec=${when (aecEnabledNow) { true -> "on"; false -> "off"; null -> "--" }} sco=${when (scoOn) { true -> "on"; false -> "off"; null -> "--" }} nívelRepr=${"%.4f".format(playbackLevel)} rotaCap=$routeName ($capName) enviosFalhados=$sendFailures aviso=${warning ?: "-"}")
                             diagFrames = 0
                             diagSilentFrames = 0
                             lastDiag = diagNow
@@ -1026,6 +1254,8 @@ class MicService : Service() {
                         // Ganho de software + ducking contra o retorno
                         // (só no caminho de voz: no modo de música o
                         // som vai para o fone, sem eco no microfone).
+                        // O ganho final (com o AGC) é calculado
+                        // depois do RMS cru, logo abaixo.
                         val duck = if (music) {
                             1.0f
                         } else {
@@ -1033,8 +1263,6 @@ class MicService : Service() {
                             if (level <= DUCK_THRESHOLD) 1.0f
                                 else (DUCK_THRESHOLD / level).coerceIn(DUCK_MIN, 1.0f)
                         }
-                        val gain = MIC_GAIN * duck
-                        lastGain = gain
                         lastDuck = duck
                         // Converte os 240 shorts lidos para bytes s16le.
                         // Se a leitura vier curta, completa com silêncio (não envia quadro parcial).
@@ -1056,6 +1284,27 @@ class MicService : Service() {
                         lastRawRms = kotlin.math.sqrt(sumSqRaw / pcm.size.coerceAtLeast(1)).toFloat()
                         lastRawPeak = peakRaw
                         captureRms = captureRms * 0.9f + lastRawRms * 0.1f
+                        // Ganho automático da captura (fix 11): o
+                        // logcat da 0.9.9 provou que a voz chega
+                        // muito baixa em todos os modos — ~0.025 no
+                        // modo música (celular longe da boca, sem
+                        // AGC na fonte MIC) e ~0.005 nos modos de
+                        // voz. O AGC sobe devagar quando o nível
+                        // fica baixo e desce rápido quando o pico
+                        // encosta no teto (limitador contra clipar).
+                        // O ducking continua valendo por cima, e o
+                        // nível cru (sem ganho) é o que alimenta o
+                        // diagnóstico e a detecção do fone mudo.
+                        agcSlowRms = agcSlowRms * 0.998f + lastRawRms * 0.002f
+                        if (lastRawPeak > AGC_PEAK_LIMIT) {
+                            agcGain = (agcGain * 0.7f).coerceAtLeast(1.0f)
+                        } else if (agcSlowRms < AGC_TARGET_LOW) {
+                            agcGain = (agcGain * 1.001f).coerceAtMost(AGC_MAX)
+                        } else if (agcSlowRms > AGC_TARGET_HIGH) {
+                            agcGain = (agcGain * 0.995f).coerceAtLeast(1.0f)
+                        }
+                        val gain = MIC_GAIN * agcGain * duck
+                        lastGain = gain
                         diagFrames++
                         if (peakRaw == 0f) diagSilentFrames++
                         // Guarda o quadro com ganho (mono) para o

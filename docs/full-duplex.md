@@ -2,7 +2,7 @@
 
 Alvo de teste: **Samsung Galaxy M23 5G (SM-M236B/DS), Android 14, One UI 6.1**.
 PC: Linux Mint 22.3, PipeWire 1.0.5, dispositivos virtuais da Parte 1 já criados.
-App versão **0.9.9** (a tela principal mostra "Versão 0.9.9").
+App versão **0.9.10** (a tela principal mostra "Versão 0.9.10").
 
 ## O que a Parte 9 faz
 
@@ -542,6 +542,58 @@ que subir e `rotaCap` tem que mostrar o microfone embutido (e
 não o do fone Bluetooth); se `rmsCru` ficar ~0 falando, a
 captura está morta no celular; se subir e a voz não sair no
 `voice2sound-mic`, a perda está depois da captura.
+
+## Correção pós-teste da Parte 9 (0.9.10): nível da voz em todos os modos
+
+Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.9 e o
+logcat coletado (`adb logcat -s Voice2SoundMic`, 14:25–15:04).
+O Eduardo falou durante todo o teste, inclusive com a música
+pausada, e a voz não chegou. O diagnóstico provou três coisas:
+
+- **Modo música (fonte MIC): a captura funciona, mas a voz
+  chega muito baixa** — rmsCru ~0.021–0.030 com a música
+  pausada e falando (celular longe da boca, sem AGC na fonte
+  MIC) — e some sob a música, que chega a 0 dBFS. Agora há um
+  AGC de software em todos os modos (ganho total de 2x a 8x,
+  subindo devagar e com limitador rápido no pico para não
+  clipar).
+- **Modos de voz (fonte VOICE_COMMUNICATION): o nível desaba
+  para ~0.003–0.005** mesmo com ducking em 1.00 e reprodução
+  em zero — o AEC (e o processamento do HAL no caminho de voz)
+  suprime a voz sem nada para cancelar. Agora o AEC só fica
+  ligado com o microfone embutido E reprodução audível; com o
+  microfone no fone, ou sem som para cancelar, ele fica
+  desligado e a voz passa inteira. O ducking continua como
+  antes (só atenua com reprodução audível).
+- **Microfone do fone Bluetooth (QCY-T13 ANC, no ouvido):
+  rmsCru ~0.0003–0.0005** — silêncio quase total, 50 a 100x
+  abaixo do microfone embutido, embora o fone estivesse no
+  ouvido: o canal SCO não entrega áudio. Com a rota no fone e
+  o RMS abaixo de 0.001 por mais de 2 s, o SCO é reaberto uma
+  vez (e a captura recriada no SCO novo); se continuar mudo, a
+  captura volta para o microfone embutido e a tela avisa
+  ("microfone do fone sem som — usando o do celular"). O
+  diagnóstico de 1 s ganhou os campos `aec`, `agc`, `sco` e o
+  aviso, e a tela mostra o aviso junto com o RMS.
+- **A reprodução travava por minutos** (taxa de recepção em
+  ~50 quadros/5 s, todos descartados como atrasados, PLC
+  congelado): o jitter buffer ficava travado com o seq esperado
+  à frente do fluxo, e os pacotes que revelariam o salto eram
+  descartados antes de entrar no mapa. Agora um vigia
+  ressincroniza para o quadro mais recente após 20 descartes
+  seguidos como atrasado (o travamento de minutos vira um corte
+  de ~100 ms) e o log mostra `ressinc`.
+
+O que conferir no teste: aplique o patch, rebuild o APK e
+confirme "Versão 0.9.10" na tela; no modo Bluetooth (fone),
+fale com o fone no ouvido — a voz tem que chegar (se a tela
+mostrar o aviso do fone sem som, a voz tem que chegar pelo
+microfone do celular); no modo voz (automático, fone e
+alto-falante), fale com a música pausada — o nível tem que ser
+parecido com o do modo música (ver o `rmsCru` e o `agc` no
+logcat); com música tocando, a voz tem que chegar sem a música
+dominar e a música não pode travar por minutos (ver o `ressinc`
+no log da reprodução).
 
 ## 1. Preparar o PC (s-mint)
 
