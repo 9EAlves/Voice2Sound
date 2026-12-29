@@ -1538,6 +1538,22 @@ fn run_full_duplex(
     let mut rtt_stale_warned = false;
     let mut rtt = RttEstimator::new();
     let mut cpu_meter = CpuMeter::new();
+    // Correção da Parte 9, fix 7: medidores VU próprios por
+    // direção. O `bridge_stats` é compartilhado com os callbacks
+    // CPAL — o callback da captura alimenta `input_meter` com a
+    // música do PC e o callback da reprodução alimenta
+    // `output_meter` com o microfone — então, no full-duplex, o
+    // "VU mic" do log misturava a música do PC e andava junto
+    // com o "VU cap", parecendo que a saída do microfone tocava
+    // o áudio capturado (a música) em vez dos quadros do
+    // celular. A fiação dos buffers está certa (o microfone toca
+    // só o jitter buffer do celular, a captura só vai para o
+    // envio UDP); o que estava cruzado era o medidor. Estes dois
+    // medidores só são alimentados aqui no loop: o do mic só com
+    // os quadros recebidos do celular, o da captura só com os
+    // quadros enviados ao celular.
+    let mic_meter = audio::processing::LevelMeter::default();
+    let cap_meter = audio::processing::LevelMeter::default();
     // Drift do lado de envio (PC -> celular): ocupação do ring de
     // captura suavizada pelo DriftController; o descarte de backlog
     // já limita o atraso, aqui o valor só é medido e logado.
@@ -1680,7 +1696,10 @@ fn run_full_duplex(
                                 sum_sq += v * v;
                             }
                             if !samples.is_empty() {
-                                bridge_stats.input_meter.update(
+                                // VU do mic (fix 7): só os quadros
+                                // recebidos do celular — o medidor
+                                // compartilhado misturava a música.
+                                mic_meter.update(
                                     peak,
                                     (sum_sq / samples.len() as f32).sqrt(),
                                 );
@@ -1831,9 +1850,9 @@ fn run_full_duplex(
                     }
                     sum_sq += s * s;
                 }
-                bridge_stats
-                    .output_meter
-                    .update(peak, (sum_sq / frame.len() as f32).sqrt());
+                // VU da captura (fix 7): só os quadros enviados ao
+                // celular — o medidor compartilhado misturava o mic.
+                cap_meter.update(peak, (sum_sq / frame.len() as f32).sqrt());
                 // Monitoramento (--monitor-mic): mistura a voz no
                 // áudio do PC que vai para o celular (teste de
                 // qualidade). Sem o flag, o quadro segue puro.
@@ -1891,8 +1910,8 @@ fn run_full_duplex(
             // revalida a cada relatório — cobre streams recriados
             // após falha, sem depender do sink/fonte padrão.
             router.ensure(true, true);
-            let (mic_peak, mic_rms) = bridge_stats.input_meter.take_snapshot();
-            let (cap_peak, cap_rms) = bridge_stats.output_meter.take_snapshot();
+            let (mic_peak, mic_rms) = mic_meter.take_snapshot();
+            let (cap_peak, cap_rms) = cap_meter.take_snapshot();
             // Correção da Parte 9, fix 6: o RTT expira sem eco novo
             // (em vez de ficar congelado no log) e o aviso sai uma
             // vez quando a medição para e quando ela volta.
@@ -2301,5 +2320,38 @@ mod tests {
         c.note_sent(t0 + Duration::from_millis(16));
         assert!(!c.note_empty(t0 + Duration::from_millis(20)));
         assert!(c.note_empty(t0 + Duration::from_millis(27)));
+    }
+
+    /// Correção da Parte 9, fix 7: os medidores VU do full-duplex
+    /// têm que ser independentes — o "VU mic" só recebe os
+    /// quadros do celular e o "VU cap" só os quadros do PC. O
+    /// bug era usar o `bridge_stats` compartilhado, que os
+    /// callbacks CPAL também alimentam (captura -> input_meter,
+    // reprodução -> output_meter): o VU do mic passava a
+    // acompanhar o VU da captura, parecendo que o microfone
+    // tocava a música. Dois medidores separados não vazam um
+    // para o outro.
+    #[test]
+    fn full_duplex_meters_are_independent() {
+        use crate::audio::processing::LevelMeter;
+        let mic = LevelMeter::default();
+        let cap = LevelMeter::default();
+        // Só a captura (música alta) alimenta o medidor dela.
+        cap.update(1.0, 0.8);
+        let (mic_peak, mic_rms) = mic.take_snapshot();
+        assert_eq!(mic_peak, 0.0, "o VU do mic não pode ver a música");
+        assert_eq!(mic_rms, 0.0);
+        let (cap_peak, cap_rms) = cap.take_snapshot();
+        assert_eq!(cap_peak, 1.0);
+        assert_eq!(cap_rms, 0.8);
+        // Só o microfone (voz) alimenta o medidor dele: o pico da
+        // captura volta a 0 no próximo snapshot (o pico zera ao
+        // ler); o RMS guarda o último valor, não o da voz.
+        mic.update(0.5, 0.25);
+        let (cap_peak2, _) = cap.take_snapshot();
+        assert_eq!(cap_peak2, 0.0, "o pico da captura não pode ver a voz");
+        let (mic_peak2, mic_rms2) = mic.take_snapshot();
+        assert_eq!(mic_peak2, 0.5);
+        assert_eq!(mic_rms2, 0.25);
     }
 }

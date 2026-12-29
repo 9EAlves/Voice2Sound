@@ -2,7 +2,7 @@
 
 Alvo de teste: **Samsung Galaxy M23 5G (SM-M236B/DS), Android 14, One UI 6.1**.
 PC: Linux Mint 22.3, PipeWire 1.0.5, dispositivos virtuais da Parte 1 já criados.
-App versão **0.9.5** (a tela principal mostra "Versão 0.9.5").
+App versão **0.9.6** (a tela principal mostra "Versão 0.9.6").
 
 ## O que a Parte 9 faz
 
@@ -253,7 +253,16 @@ para falar. O microfone do fone nunca é usado neste modo.
   garante é não pedir o SCO: sem SCO, não há motivo para o
   sistema trocar para o HFP. Se em algum aparelho o A2DP cair
   mesmo assim, o log mostra "A2DP: não" e o som fica no
-  alto-falante; o teste no s-mint é o que confirma.
+  alto-falante; o teste no s-mint é o que confirma. Desde a
+  0.9.6 (fix 7), a rota REAL é verificada pelo
+  `AudioTrack.routedDevice` a cada 200 ms: se a reprodução
+  estiver de fato no alto-falante, o microfone é travado
+  (envia silêncio, a sessão continua Alive) e a tela avisa
+  "alto-falante (música: microfone pausado)", até a rota
+  voltar para o fone — porque, com a reprodução no
+  alto-falante, o microfone do celular só captaria o
+  alto-falante (foi assim que a música chegou como
+  "microfone").
 
 O que conferir no teste: pareie o fone, escolha "Bluetooth
 (música)" e confira que a música toca no fone com qualidade de
@@ -361,6 +370,52 @@ fone. No log do PC tem que aparecer "Roteamento explícito
 ativo" com a lista dos streams; se aparecer "ROTEAMENTO:
 nenhum stream do voice2sound encontrado", copie as linhas de
 streams do log e o `pactl list sink-inputs` completo.
+
+## Correção pós-teste da Parte 9 (0.9.6): música chegando como "microfone"
+
+Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.5 e o
+roteamento do fix 6 verificado certo (`pactl`: reprodução no
+mic-sink 143, captura no monitor 162): o gravador no
+`voice2sound-mic` gravou a música do PC, não a voz — e com a
+música pausada, o microfone não captava nada, nem a voz. Duas
+causas juntas:
+
+- **No PC, os medidores VU do log estavam cruzados.** O
+  `bridge_stats` é compartilhado com os callbacks CPAL: o
+  callback da captura alimenta o `input_meter` com a música do
+  PC e o callback da reprodução alimenta o `output_meter` com o
+  microfone. No full-duplex, o "VU mic" do log misturava a
+  música e andava junto com o "VU cap", parecendo que a saída
+  do microfone tocava a música. A fiação dos buffers estava
+  certa (verificado no código: o microfone toca só o jitter
+  buffer do celular, a captura só vai para o envio UDP) — o
+  que estava cruzado era o medidor. Agora o full-duplex usa
+  medidores próprios por direção: o do mic só recebe os quadros
+  recebidos do celular, o da captura só os quadros enviados ao
+  celular. O monitoramento "Ouvir minha voz" também foi
+  verificado: ele só mistura na reprodução do celular, nunca no
+  envio do microfone.
+- **No celular, a rota pedida não era a rota real.** A
+  reprodução podia cair para o alto-falante mesmo com o fone
+  A2DP conectado — e o microfone do celular captava o
+  alto-falante. Agora a rota real é verificada pelo
+  `AudioTrack.routedDevice` a cada 200 ms e registrada no log
+  ("Reprodução roteada para: ..."). No modo "Bluetooth
+  (música)", se a reprodução estiver de fato no alto-falante, o
+  microfone é travado (envia silêncio, a sessão continua Alive)
+  e a tela avisa; quando a rota volta para o fone, o microfone
+  retoma sozinho. A captura no modo de música força o
+  microfone embutido (`setPreferredDevice`) e registra RMS +
+  rota a cada 5 s no log, para provar se o `AudioRecord` capta
+  de verdade.
+
+O que conferir no teste: grave o `voice2sound-mic` — tem que
+sair a voz, não a música; fale com música tocando sem se ouvir
+no fone; com a música pausada, fale — a voz tem que chegar. No
+log do celular (`adb logcat -s Voice2SoundMic`), confira
+"Reprodução roteada para: Bluetooth (A2DP)" e "captura: rms=..."
+se mexendo quando você fala. Se aparecer "microfone pausado",
+a reprodução caiu para o alto-falante: conecte o fone de novo.
 
 ## 1. Preparar o PC (s-mint)
 

@@ -96,6 +96,24 @@ import androidx.core.app.NotificationCompat
  * microfone na reprodução do celular, de propósito. Desligado por
  * padrão: sem ele, a voz nunca aparece no áudio do celular.
  *
+ * Parte 9, fix 7 (música chegando como microfone): duas causas
+ * juntas. No PC, os medidores VU do log estavam cruzados — o
+ * callback da captura alimentava o "VU mic" com a música do PC
+ * (ver `src/main.rs`, medidores próprios por direção) — e a
+ * fiação dos buffers estava certa (o microfone toca só o jitter
+ * buffer do celular). No celular, a rota PEDIDA nem sempre era
+ * a rota REAL: a reprodução podia cair para o alto-falante
+ * mesmo com o fone A2DP conectado, e o microfone do celular
+ * captava o alto-falante. Agora a rota real é verificada pelo
+ * `AudioTrack.routedDevice` a cada 200 ms; no modo de música,
+ * se a reprodução estiver de fato no alto-falante, o microfone
+ * é travado (envia silêncio) até a rota voltar ao fone, e a
+ * tela avisa. A captura no modo de música força o microfone
+ * embutido (`setPreferredDevice`) e registra RMS + rota a cada
+ * 5 s no log, para provar se o AudioRecord capta de verdade.
+ * O monitoramento "Ouvir minha voz" só mistura na reprodução
+ * do celular, nunca no envio do microfone (verificado no fix 7).
+ *
  * O foreground service (tipos microphone + mediaPlayback) e o
  * WakeLock parcial (Parte 9) mantêm captura e reprodução com a
  * tela apagada, dentro das regras de segundo plano do Android.
@@ -182,6 +200,27 @@ class MicService : Service() {
     // Nível da reprodução (RMS 0..1, suavizado) — a captura usa para
     // o ducking contra o retorno (correção da Parte 9, fix 2).
     @Volatile private var playbackLevel: Float = 0f
+    // Rota REAL de reprodução (Parte 9, fix 7): o que o
+    // routeAudioOutput PEDE nem sempre é o que o sistema USA —
+    // a rota de mídia pode cair para o alto-falante mesmo com o
+    // fone A2DP conectado, e aí o microfone do celular passa a
+    // captar o alto-falante (a "música no microfone"). O
+    // AudioTrack diz a rota real (routedDevice), verificada a
+    // cada 200 ms no loop de reprodução. Nulo = ainda sem rota
+    // confirmada (nesse caso o microfone fica ligado).
+    @Volatile private var playbackRoutedType: Int? = null
+    // Microfone travado no modo de música (fix 7): quando a
+    // reprodução está de fato no alto-falante, o microfone do
+    // celular só captaria o alto-falante — envia silêncio e
+    // avisa na tela, até a rota voltar para o fone.
+    @Volatile private var musicMicGated: Boolean = false
+    // Pedido de recriação do AudioTrack (fix 7): quando a rota
+    // cai para o alto-falante no modo de música, recriar o
+    // track uma vez pode resolver a rota para o A2DP.
+    @Volatile private var playbackRebuildRequested: Boolean = false
+    // Nível da captura (RMS 0..1, suavizado) — diagnóstico
+    // (fix 7): prova se o AudioRecord está captando de verdade.
+    @Volatile private var captureRms: Float = 0f
     // Monitoramento do microfone (Parte 9, fix 5): "Ouvir minha
     // voz" — ligado na tela do app, desligado por padrão. O último
     // quadro do microfone (mono, 240 amostras, já com ganho) fica
@@ -510,6 +549,70 @@ class MicService : Service() {
         return "$type (${device.productName})"
     }
 
+    /** A rota real de reprodução está num fone (A2DP, SCO, com fio, USB)? */
+    private fun isHeadsetRoute(type: Int?): Boolean = type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        || type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+        || type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+        || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+        || type == AudioDeviceInfo.TYPE_USB_HEADSET
+
+    private fun routeTypeName(type: Int?): String = when (type) {
+        null -> "desconhecida"
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth (A2DP)"
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth (fone)"
+        AudioDeviceInfo.TYPE_WIRED_HEADSET -> "fone com fio"
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "fone com fio"
+        AudioDeviceInfo.TYPE_USB_HEADSET -> "fone USB"
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "alto-falante"
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "alto-falante do ouvido"
+        else -> "tipo $type"
+    }
+
+    /**
+     * Verifica a rota REAL da reprodução (Parte 9, fix 7).
+     *
+     * O `routeAudioOutput` só diz o que foi PEDIDO; a rota de
+     * fato é do sistema, e pode cair para o alto-falante mesmo
+     * com o fone A2DP conectado — foi assim que a música passou
+     * a chegar como "microfone": o alto-falante tocava a música
+     * e o microfone do celular captava o alto-falante. O
+     * `AudioTrack.routedDevice` é a verdade, verificada aqui a
+     * cada 200 ms. Nos modos de voz a rota real só é registrada
+     * (o AEC + ducking tratam o retorno); no modo de música,
+     * se a rota real for o alto-falante, o microfone é travado
+     * (envia silêncio, a sessão continua Alive) e o track é
+     * recriado uma vez para tentar resolver a rota.
+     */
+    private fun checkPlaybackRoute(track: AudioTrack, music: Boolean) {
+        val routed = runCatching { track.routedDevice?.type }.getOrNull()
+        if (routed == playbackRoutedType) return
+        playbackRoutedType = routed
+        Log.i(TAG, "Reprodução roteada para: ${routeTypeName(routed)}")
+        if (!music) {
+            musicMicGated = false
+            return
+        }
+        // Rota confirmada e fora do fone (alto-falante, ouvido
+        // ou outra): o microfone só captaria a reprodução.
+        // Rota ainda desconhecida (nulo): não trava, dá tempo
+        // de a rota se resolver na largada.
+        if (routed != null && !isHeadsetRoute(routed)) {
+            if (!musicMicGated) {
+                musicMicGated = true
+                Log.w(TAG, "MODO MÚSICA COM A REPRODUÇÃO NO ALTO-FALANTE: o microfone do celular captaria o alto-falante — microfone pausado (enviando silêncio) até a rota voltar para o fone")
+                announceOutput("alto-falante (música: microfone pausado)")
+                // Tenta resolver a rota: reafirma o modo normal e
+                // recria o track na próxima volta do loop.
+                audioManager?.let { routeMusicOutput(it) }
+                playbackRebuildRequested = true
+            }
+        } else if (musicMicGated) {
+            musicMicGated = false
+            Log.i(TAG, "Reprodução voltou para o fone; microfone retomado")
+            announceOutput("Bluetooth (música)")
+        }
+    }
+
     /**
      * Reprodução do áudio do PC (Parte 8): recebe os quadros UDP
      * estéreo com o UdpAudioReceiver (jitter buffer + PLC) e escreve
@@ -598,8 +701,11 @@ class MicService : Service() {
                     receiver.start()
                     Log.i(TAG, "Reprodução iniciada (escutando :4051, PC em $host:$pcPort, modo=${if (music) "música (A2DP)" else "voz"})")
                     var lastLog = System.currentTimeMillis()
-                    while (running && isMusicMode() == music) {
+                    while (running && isMusicMode() == music && !playbackRebuildRequested) {
                         Thread.sleep(200)
+                        // Correção da Parte 9, fix 7: verifica a rota
+                        // REAL da reprodução (ver checkPlaybackRoute).
+                        checkPlaybackRoute(track, music)
                         val now = System.currentTimeMillis()
                         if (now - lastLog >= 5000) {
                             Log.i(TAG, "reprodução: rx=${receiver.received} plc=${receiver.plcFrames} descartados_atraso=${receiver.lateDrops} descartados_track=$playbackDroppedFrames")
@@ -607,7 +713,12 @@ class MicService : Service() {
                         }
                     }
                     if (running) {
-                        Log.i(TAG, "Modo de saída mudou; recriando a reprodução")
+                        if (playbackRebuildRequested) {
+                            playbackRebuildRequested = false
+                            Log.i(TAG, "Recriando a reprodução para resolver a rota (música no alto-falante)")
+                        } else {
+                            Log.i(TAG, "Modo de saída mudou; recriando a reprodução")
+                        }
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "Erro na reprodução: ${e.message}", e)
@@ -762,6 +873,7 @@ class MicService : Service() {
                     Log.i(TAG, "Modo de música: sem AEC/supressão/ganho automático (som no fone, sem eco)")
                 }
                 var lastHeartbeat = System.currentTimeMillis() - 1000
+                var lastCaptureLog = System.currentTimeMillis() - 5000
                 var sendFailures = 0
                 var readErrors = 0
                 var recordDead = false
@@ -797,12 +909,28 @@ class MicService : Service() {
                         if (read < pcm.size) {
                             for (i in read until pcm.size) pcm[i] = 0
                         }
+                        // Diagnóstico (fix 7): RMS da captura crua —
+                        // prova se o AudioRecord está captando de
+                        // verdade. Se for ~0 com música pausada e
+                        // falando, a captura está morta.
+                        var sumSqRaw = 0.0
+                        for (s in pcm) {
+                            val v = s / 32768.0
+                            sumSqRaw += v * v
+                        }
+                        captureRms = captureRms * 0.9f +
+                            kotlin.math.sqrt(sumSqRaw / pcm.size.coerceAtLeast(1)).toFloat() * 0.1f
+                        // Trava do microfone no modo de música (fix 7):
+                        // reprodução de fato no alto-falante = o
+                        // microfone só captaria o alto-falante.
+                        // Envia silêncio (a sessão continua Alive).
+                        val gated = music && musicMicGated
                         // Guarda o quadro com ganho (mono) para o
                         // monitoramento "Ouvir minha voz" (Parte 9,
                         // fix 5): a reprodução mistura ele na saída.
                         val gained = ShortArray(pcm.size)
                         for (i in pcm.indices) {
-                            val v = (pcm[i] * gain).toInt()
+                            val v = if (gated) 0 else (pcm[i] * gain).toInt()
                                 .coerceIn(-32768, 32767)
                             gained[i] = v.toShort()
                             bytes[i * 2] = (v and 0xFF).toByte()
@@ -824,6 +952,11 @@ class MicService : Service() {
                         if (now - lastHeartbeat >= 1000) {
                             runCatching { sender.sendHeartbeat() }
                             lastHeartbeat = now
+                        }
+                        if (now - lastCaptureLog >= 5000) {
+                            val routedCap = runCatching { record.routedDevice?.type }.getOrNull()
+                            Log.i(TAG, "captura: rms=${"%.4f".format(captureRms)} rota=${routeTypeName(routedCap)} fonte=${if (music) "música" else "voz"} travada=$gated")
+                            lastCaptureLog = now
                         }
                     }
                 } catch (e: Exception) {
@@ -880,6 +1013,28 @@ class MicService : Service() {
                 minBuf * 2
             )
             if (record.state == AudioRecord.STATE_INITIALIZED) {
+                if (music) {
+                    // Correção da Parte 9, fix 7: força o microfone
+                    // embutido como dispositivo preferido — sem
+                    // isso, em alguns aparelhos a fonte MIC pode
+                    // cair num microfone que não é o do celular
+                    // (ou a rota de captura fica no dispositivo
+                    // errado) e a voz nunca chega, embora o
+                    // AudioRecord "funcione".
+                    runCatching {
+                        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        val builtin = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+                        } else null
+                        if (builtin != null) {
+                            val ok = record.setPreferredDevice(builtin)
+                            Log.i(TAG, "Captura: microfone embutido forçado (setPreferredDevice=$ok)")
+                        } else {
+                            Log.w(TAG, "Captura: microfone embutido não encontrado na lista de entradas")
+                        }
+                    }
+                }
                 Log.i(TAG, "Captura: fonte $source (${if (music) "música, sem SCO" else "voz"})")
                 return record
             }
