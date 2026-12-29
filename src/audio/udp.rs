@@ -245,13 +245,24 @@ pub fn learn_remote(
 /// recebe. Quando o eco chega, o RTT é o tempo entre envio e eco, e
 /// a latência de ida é estimada como RTT/2. Amostras com mais de 2 s
 /// são descartadas (eco perdido ou sessão caída).
+///
+/// Correção da Parte 9, fix 6: o último RTT ficava congelado para
+/// sempre quando o eco parava de chegar (no s-mint, travou em
+/// 1862,7 ms por ~1 min) — o log mostrava um número velho como se
+/// fosse atual. Agora a amostra expira: sem eco novo por 3 s, o
+/// RTT passa a ser "sem medição" até o eco voltar.
 #[derive(Debug, Default)]
 pub struct RttEstimator {
     pending: std::collections::VecDeque<(u16, Instant)>,
     last_rtt: Option<Duration>,
+    last_sample_at: Option<Instant>,
     samples: u64,
     sum: Duration,
 }
+
+/// Sem eco novo por este tempo, o último RTT é considerado velho
+/// e deixa de ser mostrado (em vez de ficar congelado no log).
+const RTT_STALE_AFTER: Duration = Duration::from_secs(3);
 
 impl RttEstimator {
     pub fn new() -> Self {
@@ -275,14 +286,22 @@ impl RttEstimator {
         let (_, sent_at) = self.pending.remove(pos).expect("posição válida");
         let rtt = now.duration_since(sent_at);
         self.last_rtt = Some(rtt);
+        self.last_sample_at = Some(now);
         self.samples += 1;
         self.sum += rtt;
         Some(rtt)
     }
 
-    /// Último RTT medido, em ms.
-    pub fn last_rtt_ms(&self) -> Option<f64> {
-        self.last_rtt.map(|d| d.as_secs_f64() * 1000.0)
+    /// Último RTT medido, em ms — mas só se a amostra for recente:
+    /// sem eco novo por mais de 3 s, devolve `None` (sem medição),
+    /// em vez de mostrar um valor congelado no log.
+    pub fn last_rtt_ms_at(&self, now: Instant) -> Option<f64> {
+        match (self.last_rtt, self.last_sample_at) {
+            (Some(rtt), Some(at)) if now.duration_since(at) <= RTT_STALE_AFTER => {
+                Some(rtt.as_secs_f64() * 1000.0)
+            }
+            _ => None,
+        }
     }
 
     /// RTT médio de todas as amostras, em ms.
@@ -939,7 +958,10 @@ mod tests {
         assert!(rtt >= Duration::from_millis(12));
         assert!(rtt < Duration::from_millis(100));
         assert_eq!(est.samples(), 1);
-        assert!(est.last_rtt_ms().expect("ms") >= 12.0);
+        assert!(est
+            .last_rtt_ms_at(t0 + Duration::from_millis(12))
+            .expect("ms")
+            >= 12.0);
         // O mesmo eco de novo não conta duas vezes.
         assert!(est.note_received(10, t0 + Duration::from_millis(20)).is_none());
         assert_eq!(est.samples(), 1);
@@ -955,8 +977,28 @@ mod tests {
             .note_received(5, t0 + Duration::from_secs(3))
             .is_none());
         assert_eq!(est.samples(), 0);
-        assert!(est.last_rtt_ms().is_none());
+        assert!(est.last_rtt_ms_at(t0 + Duration::from_secs(3)).is_none());
         assert!(est.avg_rtt_ms().is_none());
+    }
+
+    #[test]
+    fn rtt_last_sample_expires_without_new_echo() {
+        // Correção da Parte 9, fix 6: o RTT não pode ficar
+        // congelado no log quando o eco para de chegar — sem eco
+        // novo por 3 s, a medição expira.
+        let mut est = RttEstimator::new();
+        let t0 = Instant::now();
+        est.note_sent(7, t0);
+        est.note_received(7, t0 + Duration::from_millis(20));
+        assert!(est.last_rtt_ms_at(t0 + Duration::from_millis(20)).is_some());
+        assert!(est.last_rtt_ms_at(t0 + Duration::from_secs(2)).is_some());
+        assert!(est.last_rtt_ms_at(t0 + Duration::from_secs(4)).is_none());
+        // Eco novo reativa a medição.
+        est.note_sent(8, t0 + Duration::from_secs(4));
+        est.note_received(8, t0 + Duration::from_secs(4) + Duration::from_millis(10));
+        assert!(est
+            .last_rtt_ms_at(t0 + Duration::from_secs(4) + Duration::from_millis(10))
+            .is_some());
     }
 
     /// Correção da Parte 9: o jitter buffer é a fila de adaptação de

@@ -308,6 +308,60 @@ junto com a música; desligue e confira que ela some de novo.
 No log do PC, o roteamento tem que aparecer como "Roteamento
 explícito ativo" e nenhum aviso de loopback.
 
+## Correção pós-teste da Parte 9 (0.9.6, só PC): o roteamento não movia o stream
+
+Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.5: a voz
+continuava voltando no fone, mesmo com `monitor=off`. A prova
+estava no `pactl`: o stream `application.name = "PipeWire ALSA
+[voice2sound]"` (o áudio do microfone) estava no sink 162, o
+`voice2sound-speaker` (RUNNING), e o `voice2sound-mic-sink`
+(143) estava SUSPENDED — nada escrevendo nele. Ou seja, o
+`routing.rs` da 0.9.5 não tinha movido nada.
+
+- **Causa.** A 0.9.5 identificava "nosso" stream só por
+  `application.process.id` (PID próprio, com fallback no nome do
+  binário). Mas o stream que o PipeWire mostra para a saída ALSA
+  do CPAL é `application.name = "PipeWire ALSA [voice2sound]"`,
+  com `media.name = "ALSA Playback"` — sem PID nem binário no
+  bloco para casar. E quando achava zero streams nossos, o
+  roteador não logava nada: a falha era invisível.
+- **Correção.** A identificação agora usa todos os sinais que o
+  PipeWire dá: PID, binário, o cliente dono do stream (via
+  `pactl list clients`) e `application.name` contendo
+  `voice2sound`. Depois de mover, o app relê as listas e confere
+  se o stream ficou no lugar certo — movimento que não pega vira
+  aviso no log. E se nenhum stream nosso for encontrado, o log
+  avisa alto, mostrando os streams que existem (nunca mais
+  silencioso). O PID presente continua decidindo sozinho: outro
+  PID é outro processo, mesmo com o nome parecido.
+- **RTT sem medição.** No mesmo teste, o `rtt` ficou travado em
+  1862,7 ms por ~1 min e depois voltou sozinho para ~8 ms. A
+  causa é o eco de heartbeat: quando ele para de chegar na porta
+  4051, o último valor ficava congelado no log como se fosse
+  atual. Agora a amostra expira: sem eco novo por 3 s, o log
+  mostra `rtt=-` e avisa uma vez ("sem eco de heartbeat"),
+  avisando de novo quando o eco volta. O áudio não depende do
+  eco — só a medição de latência para.
+- **Underruns.** No mesmo log, os underruns subiam ~1 por quadro
+  enviado, mesmo com o áudio fluindo normal. Era o contador, não
+  o áudio: a versão anterior zerava a cadência a cada quadro
+  enviado, então a primeira sondagem vazia do loop (ainda dentro
+  do intervalo do próximo quadro de 5 ms) contava como underrun.
+  Agora só conta quando passou um período inteiro de quadro
+  (10 ms) desde o último quadro enviado sem nada para enviar, e
+  antes do primeiro quadro não conta.
+- **Versão do app.** Só mudou o PC (roteamento, RTT, contador),
+  então o app continua na 0.9.5.
+
+O que conferir no teste: com o app rodando, `pactl list
+sink-inputs` tem que mostrar o stream do voice2sound no
+`voice2sound-mic-sink`, não no speaker; com música tocando,
+fale no microfone — a voz chega no Discord e **não** aparece no
+fone. No log do PC tem que aparecer "Roteamento explícito
+ativo" com a lista dos streams; se aparecer "ROTEAMENTO:
+nenhum stream do voice2sound encontrado", copie as linhas de
+streams do log e o `pactl list sink-inputs` completo.
+
 ## 1. Preparar o PC (s-mint)
 
 ```bash
@@ -416,8 +470,9 @@ do PC, então o simulado válido é o `--pc-audio` + `--udp-test`
 da Parte 8. Nesta VM de build o UDP é bloqueado
 (`Operation not permitted`), então testes de rede só valem no
 s-mint; aqui foram rodados `cargo check --tests` (0 warnings) e
-`cargo test` (41 passando, 7 novos: 6 de `routing` e 1 de
-`mix_monitor_frame`). O Kotlin só compila no s-mint (sem SDK
+`cargo test` (47 passando, 6 novos: 5 de `routing` e 1 de
+expiração do RTT; o teste do contador de underruns foi
+reescrito para a nova regra). O Kotlin só compila no s-mint (sem SDK
 Android nesta VM) — a sintaxe foi revisada com cuidado.
 
 ## Fora do escopo (próximas partes)

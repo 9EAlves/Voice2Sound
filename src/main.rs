@@ -931,14 +931,32 @@ fn pop_full_stereo_frame(
 /// houvesse fome real de áudio. Este contador só conta fome real:
 /// no máximo 1 underrun a cada 5 ms de captura vazia.
 #[derive(Default)]
+/// Contador de underruns do envio (PC -> celular).
+///
+/// Correção da Parte 9, fix 6: a versão anterior zerava a cadência
+/// a cada quadro enviado, então a primeira sondagem vazia do loop
+/// (ainda dentro do intervalo do próximo quadro de 5 ms, porque o
+/// loop gira mais rápido que a captura) contava como underrun —
+/// ~1 por quadro enviado no s-mint, mesmo com o áudio fluindo
+/// normal. Agora só conta quando passou um período inteiro de
+/// quadro sem nada para enviar: um quadro estava vencido e não
+/// chegou. Antes do primeiro quadro enviado, não conta (ainda está
+/// esperando a captura começar).
 struct UnderrunCounter {
     last_counted: Option<Instant>,
+    last_sent: Option<Instant>,
 }
 
 impl UnderrunCounter {
     /// Chamado quando uma iteração não encontrou quadro para enviar.
     /// Devolve `true` se isso conta como um underrun de verdade.
     fn note_empty(&mut self, now: Instant) -> bool {
+        let Some(sent) = self.last_sent else {
+            return false;
+        };
+        if now.duration_since(sent) < Duration::from_millis(10) {
+            return false;
+        }
         if self
             .last_counted
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(5))
@@ -949,10 +967,10 @@ impl UnderrunCounter {
         true
     }
 
-    /// Chamado quando um quadro foi enviado: zera a cadência, para a
-    /// próxima fome contar de novo a partir do zero.
-    fn note_sent(&mut self) {
-        self.last_counted = None;
+    /// Chamado quando um quadro foi enviado: anota o instante, para
+    /// a próxima fome só contar se um quadro inteiro vencer.
+    fn note_sent(&mut self, now: Instant) {
+        self.last_sent = Some(now);
     }
 }
 
@@ -1515,6 +1533,9 @@ fn run_full_duplex(
     let mut last_state = SessionState::Waiting;
     let mut was_down = false;
     let mut reconnects: u64 = 0;
+    // Correção da Parte 9, fix 6: avisar quando o eco de heartbeat
+    // para de chegar (RTT sem medição) e quando ele volta.
+    let mut rtt_stale_warned = false;
     let mut rtt = RttEstimator::new();
     let mut cpu_meter = CpuMeter::new();
     // Drift do lado de envio (PC -> celular): ocupação do ring de
@@ -1843,7 +1864,7 @@ fn run_full_duplex(
                 }
                 thread::sleep(Duration::from_millis(2));
             } else if sent_now > 0 {
-                pc_underrun_counter.note_sent();
+                pc_underrun_counter.note_sent(now);
             }
         }
 
@@ -1872,12 +1893,21 @@ fn run_full_duplex(
             router.ensure(true, true);
             let (mic_peak, mic_rms) = bridge_stats.input_meter.take_snapshot();
             let (cap_peak, cap_rms) = bridge_stats.output_meter.take_snapshot();
-            let rtt_txt = rtt
-                .last_rtt_ms()
+            // Correção da Parte 9, fix 6: o RTT expira sem eco novo
+            // (em vez de ficar congelado no log) e o aviso sai uma
+            // vez quando a medição para e quando ela volta.
+            let rtt_now = rtt.last_rtt_ms_at(Instant::now());
+            if rtt_now.is_none() && rtt.samples() > 0 && !rtt_stale_warned {
+                warn!("Sem eco de heartbeat há mais de 3 s — RTT sem medição (o eco do celular parou de chegar na porta 4051); o áudio continua, só a medição de latência está parada.");
+                rtt_stale_warned = true;
+            } else if rtt_now.is_some() && rtt_stale_warned {
+                info!("Eco de heartbeat voltou — RTT medido de novo.");
+                rtt_stale_warned = false;
+            }
+            let rtt_txt = rtt_now
                 .map(|v| format!("{:.1}", v))
                 .unwrap_or_else(|| "-".to_string());
-            let oneway_txt = rtt
-                .last_rtt_ms()
+            let oneway_txt = rtt_now
                 .map(|v| format!("{:.1}", v / 2.0))
                 .unwrap_or_else(|| "-".to_string());
             let cpu_txt = cpu_meter
@@ -1912,12 +1942,13 @@ fn run_full_duplex(
     drop(capture.take());
     drop(playback.take());
     info!(
-        "Full-duplex encerrado. Mic: {} quadros recebidos, {} reproduzidos. PC: {} quadros enviados ({} descartados). Reconexões: {}. RTT médio: {} ms ({} amostras). {}",
+        "Full-duplex encerrado. Mic: {} quadros recebidos, {} reproduzidos. PC: {} quadros enviados ({} descartados). Reconexões: {}. Ressincronizações do jitter do mic: {}. RTT médio: {} ms ({} amostras). {}",
         mic_frames_rx,
         mic_frames_played,
         pc_frames_sent,
         pc_frames_dropped,
         reconnects,
+        mic_jb.as_ref().map(|jb| jb.resyncs()).unwrap_or(0),
         rtt.avg_rtt_ms()
             .map(|v| format!("{:.1}", v))
             .unwrap_or_else(|| "-".to_string()),
@@ -2245,19 +2276,30 @@ mod tests {
 
     /// Correção da Parte 9: o loop de envio gira mais rápido que a
     /// cadência de 5 ms da captura, então "iteração sem quadro" não
-    /// é underrun — só fome real conta, no máximo 1 a cada 5 ms.
+    /// é underrun. Correção da Parte 9, fix 6: só conta quando
+    /// passou um período inteiro de quadro (10 ms) desde o último
+    /// quadro enviado sem nada para enviar — antes do primeiro
+    /// quadro, não conta.
     #[test]
     fn underrun_counter_counts_real_starvation_only() {
         let mut c = UnderrunCounter::default();
         let t0 = Instant::now();
-        assert!(c.note_empty(t0));
-        // Mesma iteração / logo depois: não conta de novo.
+        // Antes do primeiro quadro enviado: esperando a captura,
+        // não é fome.
         assert!(!c.note_empty(t0));
-        assert!(!c.note_empty(t0 + Duration::from_millis(4)));
-        // 5 ms depois, ainda vazio: conta mais um.
-        assert!(c.note_empty(t0 + Duration::from_millis(5)));
-        // Quadro enviado zera a cadência: a próxima fome conta.
-        c.note_sent();
-        assert!(c.note_empty(t0 + Duration::from_millis(6)));
+        assert!(!c.note_empty(t0 + Duration::from_millis(20)));
+        c.note_sent(t0);
+        // Dentro do intervalo do próximo quadro: não conta.
+        assert!(!c.note_empty(t0 + Duration::from_millis(2)));
+        assert!(!c.note_empty(t0 + Duration::from_millis(9)));
+        // Passou um período inteiro de quadro sem nada: conta.
+        assert!(c.note_empty(t0 + Duration::from_millis(11)));
+        // Logo depois: não conta de novo (no máximo 1 a cada 5 ms).
+        assert!(!c.note_empty(t0 + Duration::from_millis(12)));
+        assert!(c.note_empty(t0 + Duration::from_millis(16)));
+        // Quadro enviado recomeça a contagem do zero.
+        c.note_sent(t0 + Duration::from_millis(16));
+        assert!(!c.note_empty(t0 + Duration::from_millis(20)));
+        assert!(c.note_empty(t0 + Duration::from_millis(27)));
     }
 }
