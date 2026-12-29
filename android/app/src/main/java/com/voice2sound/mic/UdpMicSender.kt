@@ -28,10 +28,23 @@ class UdpMicSender(private val host: String, private val port: Int) {
         const val FRAME_BYTES_MONO = FRAME_SAMPLES * 2
     }
 
-    private val socket = DatagramSocket()
+    private var socket = DatagramSocket()
     private val address: InetAddress = InetAddress.getByName(host)
     private var seq: Int = 0
     private var timestamp: Int = 0 // em amostras, com wrap (u32)
+
+    /**
+     * Recria o socket de envio (correção da Parte 9, fix 2): depois
+     * de uma queda de Wi-Fi, o socket antigo pode ficar preso à
+     * interface que caiu e os envios falham para sempre, mesmo com
+     * a rede de volta. O MicService recria o sender quando os
+     * envios falham seguidos demais.
+     */
+    @Synchronized
+    fun resetSocket() {
+        runCatching { socket.close() }
+        socket = DatagramSocket()
+    }
 
     private fun encode(kind: Byte, payload: ByteArray): ByteArray {
         val buf = ByteBuffer.allocate(HEADER_LEN + payload.size)

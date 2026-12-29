@@ -351,6 +351,9 @@ pub struct JitterBuffer {
     last_frame: Vec<i16>,
     consecutive_plc: u32,
     late_drops: u64,
+    /// Ressincronizações após salto grande de seq (ex.: volta do
+    /// Wi-Fi) — ver pop_frame.
+    resyncs: u64,
     /// Contador de pushes sem perda, para reduzir o alvo gradualmente.
     clean_pushes: u32,
 }
@@ -365,6 +368,7 @@ impl JitterBuffer {
             last_frame: vec![0; FRAME_SAMPLES * channels.max(1) as usize],
             consecutive_plc: 0,
             late_drops: 0,
+            resyncs: 0,
             clean_pushes: 0,
         }
     }
@@ -379,6 +383,11 @@ impl JitterBuffer {
 
     pub fn late_drops(&self) -> u64 {
         self.late_drops
+    }
+
+    /// Quantas vezes o buffer ressincronizou após um salto de seq.
+    pub fn resyncs(&self) -> u64 {
+        self.resyncs
     }
 
     /// Insere um quadro. Pacotes duplicados ou mais antigos que o
@@ -463,6 +472,23 @@ impl JitterBuffer {
             }
         }
         let expected = self.expected_seq.unwrap_or(0);
+        // Ressincronização (correção da Parte 9, fix 2): se o quadro
+        // esperado sumiu e só há quadros muito à frente (salto maior
+        // que 32, ex.: a volta do Wi-Fi depois de segundos fora), o
+        // esperado nunca chega e o `has_later` abaixo nunca é
+        // verdadeiro — o buffer trava para sempre, mesmo com pacotes
+        // chegando (o mesmo travamento existia no receiver Android).
+        // Nesse caso o salto é perda definitiva: pula para o menor
+        // seq presente e segue. O teto de 32 quadros continua valendo
+        // para buracos pequenos, que viram PLC normalmente.
+        if let Some((&first, _)) = self.frames.iter().next() {
+            if seq_diff(first, expected) > 32 {
+                self.resyncs += 1;
+                self.expected_seq = Some(first);
+                self.consecutive_plc = 0;
+                return self.pop_frame();
+            }
+        }
         if let Some(frame) = self.frames.remove(&expected) {
             self.expected_seq = Some(expected.wrapping_add(1));
             self.consecutive_plc = 0;
@@ -732,6 +758,33 @@ mod tests {
         assert_eq!(plc_seqs, vec![4]);
         // Quadro atrasado depois do consumo é descartado.
         assert_eq!(jb.push(4, &frame(4)), PushOutcome::Late);
+    }
+
+    #[test]
+    fn jitter_buffer_resyncs_after_large_gap() {
+        let mut jb = JitterBuffer::new(1);
+        let frame = |v: i16| vec![v; FRAME_SAMPLES];
+        // Consome os quadros 0..8 para fixar o esperado em 9.
+        for s in 0..9u16 {
+            jb.push(s, &frame(s as i16));
+        }
+        for _ in 0..9 {
+            jb.pop_frame().expect("quadro");
+        }
+        // Salto grande (volta do Wi-Fi depois de segundos fora):
+        // o esperado (9) nunca chega; chegam 100..108. Sem a
+        // ressincronização, pop_frame retornaria None para sempre.
+        for s in 100..109u16 {
+            jb.push(s, &frame(s as i16));
+        }
+        assert_eq!(jb.resyncs(), 0);
+        let f = jb.pop_frame().expect("ressincroniza e devolve quadro");
+        assert_eq!(f.seq, 100);
+        assert!(!f.plc);
+        assert_eq!(jb.resyncs(), 1);
+        // E segue em ordem a partir daí.
+        let f2 = jb.pop_frame().expect("101");
+        assert_eq!(f2.seq, 101);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Alvo de teste: **Samsung Galaxy M23 5G (SM-M236B/DS), Android 14, One UI 6.1**.
 PC: Linux Mint 22.3, PipeWire 1.0.5, dispositivos virtuais da Parte 1 já criados.
-App versão **0.9.1** (a tela principal mostra "Versão 0.9.1").
+App versão **0.9.2** (a tela principal mostra "Versão 0.9.2").
 
 ## O que a Parte 9 faz
 
@@ -123,6 +123,61 @@ por 5 min, sem subir com o tempo; `underruns` perto de zero;
 nenhum apito com fone com fio nem no alto-falante; ao conectar e
 desconectar o fone com o app rodando, a saída troca sozinha.
 
+## Correção pós-teste da Parte 9 (0.9.2): captação fraca, retorno e reconexão do app
+
+Reteste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.1: a
+latência ficou resolvida — a ida quase sempre entre 1 e 37 ms,
+sem subir com o tempo. Faltaram três coisas:
+
+1. **Captação caiu muito.** No primeiro teste o microfone pegava
+   tudo até 30 cm; com a 0.9.1, bem menos. Causa: a fonte
+   `VOICE_COMMUNICATION` aplica AEC + supressão de ruído + ganho
+   automático da plataforma, e a supressão abafava a voz próxima.
+   Correção: o cancelador de eco continua ligado (é ele que segura
+   o apito), mas a supressão de ruído e o ganho automático são
+   desligados na sessão de captura (`NoiseSuppressor` e
+   `AutomaticGainControl` com `enabled=false`), e o ganho passa a
+   ser fixo em software (2x, +6 dB, com limite para não clipar).
+   Ressalva: em alguns aparelhos a supressão vive no HAL e não
+   desliga por aqui — nesse caso o ganho de software é o que
+   compensa. O microfone tem que voltar a captar voz normal a
+   30 cm, sem o apito.
+2. **Retorno do áudio que está ouvindo.** O som do alto-falante
+   volta pelo microfone e faz o loop PC → celular → microfone →
+   PC; o AEC sozinho não cancela tudo com o viva-voz alto.
+   Correção: além do AEC, o microfone sofre *ducking* ligado ao
+   nível da reprodução — quando o alto-falante está alto, o ganho
+   do microfone cai (mínimo 0.25x) e o loop perde força; com a
+   reprodução baixa, o ganho volta ao normal. Junto, o volume da
+   reprodução foi para 0.9, tirando um pouco do ganho do loop sem
+   o som ficar baixo. Se ainda houver retorno audível, abaixe o
+   volume do celular: o retorno cresce com o volume do viva-voz.
+3. **Reconexão: só o lado PC voltava.** No log do PC a sessão
+   caía para `Down` e voltava sozinha (`reconexões=1`), mas o
+   Eduardo teve que parar e iniciar o app manualmente. Causa
+   principal, no receiver Android: o jitter buffer travava após
+   o salto de seq — com 10 s fora, o seq pula ~2000 quadros, o
+   quadro esperado nunca chega e o `drain()` retornava vazio
+   para sempre, mesmo com pacotes chegando (o mesmo travamento
+   existia no `JitterBuffer` do PC, que só se salvava porque o
+   full-duplex reinicia o buffer na reconexão). Correção: os dois
+   lados ressincronizam após salto maior que 32 quadros (pulam
+   para o menor seq presente e seguem; buracos pequenos continuam
+   virando PLC). Junto: o socket de recepção é recriado se
+   quebrar, a captura recria o `AudioRecord` e o socket de envio
+   se falharem seguidos, e o host/porta ficam salvos — se o
+   sistema matar o serviço, ele retoma sozinho com os dados
+   salvos (antes, o restart vinha com intent nulo e o serviço
+   morria). O log do celular (`Voice2SoundAudio`) mostra
+   "Ressincronizando jitter buffer" quando isso acontece.
+
+O que conferir no reteste: fale a 30 cm do celular e confira no
+Discord se a voz chega clara; com música alta no alto-falante,
+não pode haver retorno audível do que está tocando; desligue o
+Wi-Fi do celular por ~10 s e ligue de novo — o áudio tem que
+voltar sozinho nos dois sentidos, sem tocar no app, e a sessão
+tem que voltar a `Alive` com `reconexões=1`.
+
 ## 1. Preparar o PC (s-mint)
 
 ```bash
@@ -170,7 +225,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 No celular (Galaxy M23 5G, Android 14):
-1. Abra o app **Voice2Sound Mic** e confira **"Versão 0.9.1"** na tela.
+1. Abra o app **Voice2Sound Mic** e confira **"Versão 0.9.2"** na tela.
 2. Digite o IP do PC e a porta `4052`.
 3. Toque em **Iniciar** e permita o microfone quando pedir.
 4. Toque música/vídeo no PC com a saída em Voice2Sound-Speaker:
@@ -218,8 +273,9 @@ do PC, então o simulado válido é o `--pc-audio` + `--udp-test`
 da Parte 8. Nesta VM de build o UDP é bloqueado
 (`Operation not permitted`), então testes de rede só valem no
 s-mint; aqui foram rodados `cargo check --tests` (0 warnings) e
-`cargo test` (33 passando, 2 novos: `UnderrunCounter` e
-`jitter_buffer_stays_bounded_when_sender_is_faster`).
+`cargo test` (34 passando, 3 novos: `UnderrunCounter`,
+`jitter_buffer_stays_bounded_when_sender_is_faster` e
+`jitter_buffer_resyncs_after_large_gap`).
 
 ## Fora do escopo (próximas partes)
 

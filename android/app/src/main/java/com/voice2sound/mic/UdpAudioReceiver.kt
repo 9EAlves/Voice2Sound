@@ -73,7 +73,24 @@ class UdpAudioReceiver(
     fun start() {
         if (running) return
         running = true
-        thread = Thread({ receiveLoop() }, "v2s-audio-recv").also { it.start() }
+        // Correção da Parte 9, fix 2 — retentativa do socket: se o
+        // receiveLoop morrer (ex.: a interface de rede sumiu com o
+        // Wi-Fi e o socket quebrou), recria o socket depois de 500 ms
+        // e continua, em vez de deixar a reprodução parada até o
+        // usuário reiniciar o app. O stop() continua funcionando
+        // porque o loop só repete enquanto `running` for true.
+        thread = Thread({
+            while (running) {
+                try {
+                    receiveLoop()
+                } catch (e: Exception) {
+                    if (running) Log.e(TAG, "Recepção caiu; tentando de novo em 500 ms: ${e.message}", e)
+                }
+                if (running) {
+                    try { Thread.sleep(500) } catch (_: InterruptedException) { return@Thread }
+                }
+            }
+        }, "v2s-audio-recv").also { it.start() }
         Log.i(TAG, "Recepção iniciada na porta $listenPort, heartbeats para $pcHost:$pcPort")
     }
 
@@ -134,6 +151,7 @@ class UdpAudioReceiver(
             if (running) Log.e(TAG, "Erro na recepção: ${e.message}", e)
         } finally {
             runCatching { socket.close() }
+            this.socket = null
             Log.i(TAG, "Recepção encerrada (rx=$received plc=$plcFrames)")
         }
     }
@@ -196,6 +214,24 @@ class UdpAudioReceiver(
                 expectedSeq = frames.firstKey()
             }
             val expected = expectedSeq ?: return
+            // Ressincronização (correção da Parte 9, fix 2) — A CAUSA
+            // da reprodução não voltar após a queda do Wi-Fi: se o
+            // quadro esperado sumiu e só há quadros muito à frente
+            // (salto maior que 32, ex.: 10 s fora = ~2000 quadros),
+            // o `hasLater` abaixo nunca é verdadeiro e o drain
+            // retorna None para sempre, mesmo com pacotes chegando —
+            // a reprodução travava até o usuário reiniciar o app,
+            // embora o lado PC já tivesse reconectado (o log do PC
+            // mostrava a sessão Alive de novo). O salto é perda
+            // definitiva: pula para o menor seq presente e segue.
+            // Buracos pequenos (<= 32) continuam virando PLC.
+            val first = frames.firstKey()
+            if (seqDiff(first, expected) > 32) {
+                Log.w(TAG, "Ressincronizando jitter buffer: esperado $expected, próximo $first (salto ${seqDiff(first, expected)})")
+                expectedSeq = first
+                consecutivePlc = 0
+                continue
+            }
             val frame = frames.remove(expected)
             if (frame != null) {
                 consecutivePlc = 0
