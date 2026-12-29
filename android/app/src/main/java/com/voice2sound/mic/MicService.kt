@@ -14,7 +14,6 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
-import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
@@ -29,8 +28,9 @@ import androidx.core.app.NotificationCompat
  * Serviço em primeiro plano que captura o microfone e envia por UDP
  * (Parte 7) e reproduz o áudio do PC recebido por UDP (Parte 8).
  *
- * AudioRecord com fonte VOICE_COMMUNICATION (usa o AEC do hardware),
- * mono PCM s16le 48 kHz, quadros de 5 ms (240 amostras = 480 bytes).
+ * AudioRecord com fonte VOICE_COMMUNICATION (sem AEC desde o
+ * fix 12 — o AcousticEchoCanceler suprimia a voz), mono PCM
+ * s16le 48 kHz, quadros de 5 ms (240 amostras = 480 bytes).
  * AudioTrack com PERFORMANCE_MODE_LOW_LATENCY, estéreo PCM s16le
  * 48 kHz, quadros de 5 ms (480 amostras = 960 bytes).
  *
@@ -43,8 +43,9 @@ import androidx.core.app.NotificationCompat
  * AEC do hardware não tem a reprodução como referência, e o
  * microfone capta o alto-falante, que volta para o PC, que manda de
  * volta para o celular — realimentação. A correção volta a
- * reprodução para USAGE_VOICE_COMMUNICATION (com o microfone, o
- * AEC cancela o eco) e força o viva-voz pelo AudioManager
+ * reprodução para USAGE_VOICE_COMMUNICATION (o AEC não existe
+ * mais desde o fix 12; o eco é contido pelo ducking do microfone)
+ * e força o viva-voz pelo AudioManager
  * (setCommunicationDevice para o alto-falante embutido quando não
  * há fone conectado), então o som sai no alto-falante, não mais no
  * ouvido. O volume agora é o do canal de voz, controlado pelas
@@ -136,25 +137,23 @@ import androidx.core.app.NotificationCompat
  * envios; o broadcast do diagnóstico agora é explícito e o valor fica salvo em
  * preferências, para a tela mostrar o RMS real sem depender do broadcast chegar.
  *
- * Parte 9, fix 11 (o logcat da 0.9.9 provou onde a voz se perde): (1) no modo
- * de música a captura funciona, mas a voz chega muito baixa (~0.025 RMS com o
- * celular longe da boca, sem AGC na fonte MIC) e some sob a música — agora há
- * um AGC de software (2x a 8x, com limitador no pico) em todos os modos. (2)
- * Nos modos de voz o nível desaba para ~0.003–0.005 mesmo com ducking em 1.00
- * e reprodução em zero: o AEC suprime a voz sem nada para cancelar — agora o
- * AEC só fica ligado com o microfone embutido E reprodução audível; com o
- * microfone no fone, ou sem som para cancelar, ele fica desligado. (3) O
- * microfone do fone Bluetooth (QCY-T13 ANC, no ouvido) entrega ~0.0004 — o
- * canal SCO não entrega áudio: com a rota no fone e o RMS abaixo de 0.001 por
- * mais de 2 s, o SCO é reaberto uma vez (e a captura recriada); se continuar
- * mudo, a captura volta para o microfone embutido e a tela avisa. (4) A
- * reprodução travava por minutos com a taxa de recepção em ~50 quadros/5 s,
- * todos descartados como atrasados e o PLC congelado: o jitter buffer ficava
- * travado com o seq esperado à frente do fluxo e os pacotes que revelariam o
- * salto eram descartados antes de entrar no mapa — agora um vigia ressincroniza
- * para o quadro mais recente após 20 descartes seguidos como atrasado (ver
- * UdpAudioReceiver). O diagnóstico de 1 s ganhou os campos aec, agc, sco e o
- * aviso, e a tela mostra o aviso junto com o RMS.
+ * Parte 9, fix 12 (o logcat da 0.9.10 provou que o AEC é o
+ * matador da voz): no modo Bluetooth (fone), depois do fallback
+ * para o microfone embutido, o AEC ligou (microfone embutido +
+ * reprodução audível, nívelRepr ~0.02) e a voz ficou suprimida
+ * em rmsCru ~0.0004 falando direto — mesmo celular, mesmo
+ * microfone, mesmo alto-falante que no modo música (fonte MIC,
+ * sem AEC), onde o mesmo microfone capta 0.02–0.43 e o PC recebe
+ * (VU mic com picos em 0 dBFS). O AcousticEchoCanceler não é
+ * mais criado em modo nenhum: o campo `aec=` do diagnóstico
+ * agora lê sempre `off`. A proteção contra o eco fica só com o
+ * ducking do microfone (que atenua com a reprodução audível) e
+ * com o volume da reprodução em 0.9. Risco honesto: sem AEC, o
+ * eco pode voltar com a reprodução no alto-falante do celular;
+ * o uso principal é a reprodução no fone Bluetooth, que vaza
+ * pouco para o microfone embutido. O AGC (2x–8x, com limitador),
+ * a reabertura do SCO + fallback para o microfone embutido com
+ * aviso na tela e o vigia do jitter buffer continuam iguais.
  *
  * O foreground service (tipos microphone + mediaPlayback) e o
  * WakeLock parcial (Parte 9) mantêm captura e reprodução com a
@@ -247,16 +246,6 @@ class MicService : Service() {
         private const val BT_SILENT_RMS = 0.001f
         private const val BT_SILENT_MS = 2000L
         private const val SCO_REOPEN_COOLDOWN_MS = 10000L
-        // AEC só quando faz falta (fix 11): o logcat da 0.9.9
-        // provou que nos modos de voz o nível desaba para
-        // ~0.003–0.005 mesmo com ducking em 1.00 e reprodução em
-        // zero — o cancelador de eco (e o processamento do HAL no
-        // caminho VOICE_COMMUNICATION) suprime a voz mesmo sem
-        // nada para cancelar. O AEC só fica ligado com o
-        // microfone embutido E reprodução audível (acima deste
-        // nível); sem som para cancelar, ou com o microfone no
-        // fone, ele fica desligado e a voz passa inteira.
-        private const val AEC_PLAYBACK_THRESHOLD = 0.01f
         // Diagnóstico do microfone (Parte 9, fix 8): a tela do app
         // mostra ao vivo se o microfone está captando (RMS), a rota,
         // se está travado e o modo — sem precisar de logcat. O
@@ -335,8 +324,12 @@ class MicService : Service() {
     @Volatile private var lastFallbackApplyAt = 0L
     // Aviso atual do microfone na tela (fix 11): vazio = sem aviso.
     @Volatile private var micWarning: String? = null
-    // Estado pedido do AEC (fix 11): null = ainda sem decidir.
-    @Volatile private var aecEnabledNow: Boolean? = null
+    // Estado do AEC (fix 12): o AcousticEchoCanceler não é
+    // mais criado em modo nenhum — o logcat da 0.9.10 provou que
+    // ele suprime a voz (rmsCru ~0.0004 falando, contra 0.02–0.43
+    // sem ele, mesmo microfone). Fica sempre false, e o campo
+    // `aec=` do diagnóstico lê sempre `off`.
+    @Volatile private var aecEnabledNow: Boolean? = false
     // Monitoramento do microfone (Parte 9, fix 5): "Ouvir minha
     // voz" — ligado na tela do app, desligado por padrão. O último
     // quadro do microfone (mono, 240 amostras, já com ganho) fica
@@ -787,7 +780,7 @@ class MicService : Service() {
      * e o microfone do celular captava o alto-falante. O
      * `AudioTrack.routedDevice` é a verdade, verificada aqui a
      * cada 200 ms. Nos modos de voz a rota real só é registrada
-     * (o AEC + ducking tratam o retorno).
+     * (o ducking trata o retorno).
      *
      * Fix 9 — a trava do microfone foi REMOVIDA: no modo de
      * música, se a rota real for o alto-falante, a tela só avisa
@@ -922,8 +915,9 @@ class MicService : Service() {
                     // Correção da Parte 9, fix 2: volume da reprodução em
                     // 0.9 — tira um pouco do ganho do loop acústico
                     // (alto-falante -> microfone -> PC -> celular) sem o som
-                    // ficar baixo; o resto do retorno é tratado pelo AEC e
-                    // pelo ducking do microfone.
+                    // ficar baixo; o resto do retorno é tratado pelo
+                    // ducking do microfone (o AEC não existe mais
+                    // desde o fix 12).
                     track.setVolume(0.9f)
                     track.play()
                     receiver.start()
@@ -976,10 +970,12 @@ class MicService : Service() {
                     // USAGE_MEDIA). No modo mídia o AEC do hardware
                     // não tinha a reprodução como referência e o
                     // microfone realimentava o alto-falante (apito
-                    // infinito). No caminho de voz o AEC cancela o
-                    // eco; o roteamento para o viva-voz é feito pelo
-                    // AudioManager (ver routeAudioOutput), então o
-                    // som sai no alto-falante, não no ouvido.
+                    // infinito). O AEC não existe mais desde o fix
+                    // 12 (suprimia a voz); o eco é contido pelo
+                    // ducking do microfone. O roteamento para o
+                    // viva-voz é feito pelo AudioManager (ver
+                    // routeAudioOutput), então o som sai no
+                    // alto-falante, não no ouvido.
                     // No modo de música (fix 4) é USAGE_MEDIA: é o
                     // caminho de mídia, que cai no A2DP do fone.
                     .setUsage(
@@ -1022,15 +1018,17 @@ class MicService : Service() {
      * Captação fraca: a fonte VOICE_COMMUNICATION aplica AEC +
      * supressão de ruído + ganho automático da plataforma, e a
      * supressão abafava a voz próxima (no primeiro teste, sem o
-     * viva-voz forçado, o microfone pegava tudo até 30 cm). Aqui
-     * o cancelador de eco fica ligado (é ele que segura o apito),
-     * mas a supressão de ruído e o ganho automático são
-     * desligados — e o ganho passa a ser fixo, em software
-     * (MIC_GAIN), bem mais previsível. Ressalva honesta: em
-     * alguns aparelhos a supressão vive no HAL e não desliga por
-     * aqui; nesse caso o ganho de software é o que compensa.
+     * viva-voz forçado, o microfone pegava tudo até 30 cm). A
+     * supressão de ruído e o ganho automático são desligados, e
+     * o ganho passa a ser fixo, em software (MIC_GAIN), bem mais
+     * previsível. O cancelador de eco (AcousticEchoCanceler) NÃO
+     * é criado desde o fix 12: o logcat da 0.9.10 provou que ele
+     * suprime a voz (rmsCru ~0.0004 falando, contra 0.02–0.43
+     * sem ele, mesmo microfone). Ressalva honesta: em alguns
+     * aparelhos a supressão vive no HAL e não desliga por aqui;
+     * nesse caso o ganho de software é o que compensa.
      *
-     * Retorno do áudio: além do AEC, o microfone sofre ducking
+     * Retorno do áudio: sem AEC, o microfone sofre ducking
      * ligado ao nível da reprodução — quando o alto-falante está
      * alto, o ganho do microfone cai (mínimo 0.25x), tirando
      * força do loop acústico; com a reprodução baixa, o ganho
@@ -1074,30 +1072,23 @@ class MicService : Service() {
                     continue
                 }
                 // Efeitos da sessão de captura (só no caminho de
-                // voz): AEC ligado, supressão de ruído e ganho
-                // automático desligados (ver acima). Cada um pode
-                // não existir no aparelho (create nulo). No modo de
-                // música não há efeitos: o som vai para o fone,
-                // não para o alto-falante, então não há eco para
-                // cancelar.
-                var aec: AcousticEchoCanceler? = null
+                // voz): supressão de ruído e ganho automático
+                // desligados (ver acima). O cancelador de eco NÃO
+                // é criado desde o fix 12: o logcat da 0.9.10
+                // provou que ele suprime a voz (rmsCru ~0.0004
+                // falando, contra 0.02–0.43 sem ele, mesmo
+                // microfone) — o `aec=` do diagnóstico lê sempre
+                // `off`. Cada efeito pode não existir no aparelho
+                // (create nulo). No modo de música não há
+                // efeitos: o som vai para o fone, não para o
+                // alto-falante, então não há eco para cancelar.
                 var ns: NoiseSuppressor? = null
                 var agc: AutomaticGainControl? = null
                 if (!music) {
                     val sessionId = record.audioSessionId
-                    aec = AcousticEchoCanceler.create(sessionId)
-                    if (aec != null) {
-                        // Fix 11: começa ligado, mas o loop de
-                        // captura desliga quando não faz falta (sem
-                        // reprodução audível ou com o microfone no
-                        // fone) — ver o bloco de diagnóstico de 1 s.
-                        runCatching { aec.enabled = true }
-                        aecEnabledNow = runCatching { aec.enabled }.getOrNull()
-                        Log.i(TAG, "Cancelador de eco: disponível, enabled=${aec.enabled}")
-                    } else {
-                        Log.w(TAG, "Cancelador de eco: não disponível neste aparelho")
-                        aecEnabledNow = null
-                    }
+                    // Fix 12 — AEC desligado de vez (ver acima).
+                    aecEnabledNow = false
+                    Log.i(TAG, "Cancelador de eco: desligado (fix 12 — AEC suprime a voz)")
                     ns = NoiseSuppressor.create(sessionId)
                     if (ns != null) {
                         runCatching { ns.enabled = false }
@@ -1146,25 +1137,12 @@ class MicService : Service() {
                             val capName = routedCap?.productName?.toString() ?: "?"
                             val capType = routedCap?.type
                             val scoOn = isScoOn()
-                            // Fix 11 — AEC só quando faz falta (só
-                            // nos modos de voz): com o microfone
-                            // embutido E reprodução audível, o AEC
-                            // segura o eco do alto-falante; sem som
-                            // para cancelar, ou com o microfone no
-                            // fone, ele fica desligado e a voz passa
-                            // inteira. O logcat da 0.9.9 provou que
-                            // o AEC suprimia a voz (~0.005) mesmo
-                            // com ducking em 1.00 e reprodução em
-                            // zero.
-                            if (!music && aec != null && capType != null) {
-                                val aecNeeded = capType == AudioDeviceInfo.TYPE_BUILTIN_MIC
-                                    && playbackLevel > AEC_PLAYBACK_THRESHOLD
-                                if (aecNeeded != aecEnabledNow) {
-                                    runCatching { aec.enabled = aecNeeded }
-                                    aecEnabledNow = runCatching { aec.enabled }.getOrNull()
-                                    Log.i(TAG, "Cancelador de eco ${if (aecNeeded) "ligado" else "desligado"} (rotaCap=$routeName, nívelRepr=${"%.4f".format(playbackLevel)})")
-                                }
-                            }
+                            // Fix 12 — o AEC não existe mais: o
+                            // AcousticEchoCanceler não é criado em
+                            // modo nenhum (o logcat da 0.9.10 provou
+                            // que ele suprime a voz) e `aecEnabledNow`
+                            // fica sempre false. A proteção contra o
+                            // eco é só o ducking.
                             // Fix 11 — microfone do fone Bluetooth
                             // mudo (só nos modos de voz; no modo de
                             // música a captura nunca usa o fone). O
@@ -1352,7 +1330,6 @@ class MicService : Service() {
                 } finally {
                     runCatching { record.stop() }
                     // Libera os efeitos antes do AudioRecord.
-                    runCatching { aec?.release() }
                     runCatching { ns?.release() }
                     runCatching { agc?.release() }
                     record.release()
@@ -1379,8 +1356,9 @@ class MicService : Service() {
      * acionar o SCO do Bluetooth — é o canal que apps de gravação
      * de vídeo usam, por isso o A2DP continua ativo); se o MIC não
      * inicializar, tenta CAMCORDER, que também não aciona o SCO.
-     * Nos outros modos continua VOICE_COMMUNICATION (com o AEC do
-     * hardware). Devolve nulo se nenhuma fonte inicializar.
+     * Nos outros modos continua VOICE_COMMUNICATION (sem AEC desde
+     * o fix 12 — o AcousticEchoCanceler suprimia a voz). Devolve
+     * nulo se nenhuma fonte inicializar.
      *
      * Fix 9 — o microfone embutido forçado foi removido: o
      * `setPreferredDevice` podia cair num dispositivo que não

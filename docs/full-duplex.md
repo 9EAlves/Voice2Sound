@@ -595,6 +595,49 @@ logcat); com música tocando, a voz tem que chegar sem a música
 dominar e a música não pode travar por minutos (ver o `ressinc`
 no log da reprodução).
 
+## Correção pós-teste da Parte 9 (0.9.11): AEC desligado de vez
+
+Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.10 e o
+logcat coletado (`adb logcat -s Voice2SoundMic`, 15:22–15:32,
+328 linhas `diag mic 1s:`). O Eduardo falou durante todo o
+teste e a voz continuou sem chegar, mesmo com o AGC levantando
+o nível (VU mic com picos em 0 dBFS no PC). O logcat provou
+onde a voz morre:
+
+- **O microfone do fone Bluetooth (QCY-T13 ANC) está morto.**
+  rmsCru ~0.0003–0.0005 por minutos no modo voz (HFP), com o
+  SCO ligado e disponível. A reabertura do SCO da 0.9.10
+  falhou, mas o fallback para o microfone embutido funcionou
+  (a rota virou tipo 15, microfone do celular) e o aviso
+  apareceu na tela. Esse mecanismo continua igual.
+- **Depois do fallback, o AEC matou a voz.** Com o microfone
+  embutido e reprodução audível (nívelRepr ~0.02), o AEC ligou
+  e a voz ficou suprimida em rmsCru ~0.0004 falando direto.
+  Mesmo celular, mesmo microfone, mesmo alto-falante: no modo
+  Bluetooth (música), fonte MIC sem AEC, o mesmo microfone
+  capta rmsCru 0.02–0.43 com picos até 0.96, e o PC recebe
+  (VU mic com picos em 0 dBFS). Conclusão: o
+  AcousticEchoCanceler da sessão de captura suprime a voz —
+  ele não é mais criado em modo nenhum, e o campo `aec=` do
+  diagnóstico lê sempre `off`. O AGC (2x–8x, com limitador),
+  o ducking, a reabertura do SCO + fallback e o vigia do
+  jitter buffer continuam iguais.
+- **Risco honesto:** sem AEC, o eco pode voltar quando a
+  reprodução estiver no alto-falante do celular. A proteção
+  que fica é o ducking do microfone (atenua com a reprodução
+  audível) e o volume da reprodução em 0.9. O uso principal é
+  a reprodução no fone Bluetooth, que vaza pouco para o
+  microfone embutido.
+
+O que conferir no teste: aplique o patch, rebuild o APK e
+confirme "Versão 0.9.11" na tela; no modo Bluetooth (fone),
+depois do fallback para o microfone embutido, fale com a
+música pausada — o `rmsCru` do `diag mic 1s:` tem que subir
+acima de 0.01 falando (antes ficava ~0.0004) e o `aec=` tem
+que ler sempre `off`; grave com `parecord
+--device=voice2sound-mic /tmp/teste-mic.wav`, fale 5 s e
+ouça com `paplay` — a voz tem que estar inteligível.
+
 ## 1. Preparar o PC (s-mint)
 
 ```bash
