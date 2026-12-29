@@ -129,6 +129,13 @@ import androidx.core.app.NotificationCompat
  * continua na tela (RMS, rota, modo); o campo "travado" mostra
  * sempre "não".
  *
+ * Parte 9, fix 10 (a voz sumiu em todos os modos e a tela ficou em "Mic: --" mesmo
+ * na 0.9.8, que devia mostrar 0.0000): o diagnóstico virou prova — o logcat mostra
+ * a cada segundo fonte, estado do AudioRecord, amostras lidas, RMS cru e com
+ * ganho, silêncio, rota de captura (tipo + nome do dispositivo), ducking e
+ * envios; o broadcast do diagnóstico agora é explícito e o valor fica salvo em
+ * preferências, para a tela mostrar o RMS real sem depender do broadcast chegar.
+ *
  * O foreground service (tipos microphone + mediaPlayback) e o
  * WakeLock parcial (Parte 9) mantêm captura e reprodução com a
  * tela apagada, dentro das regras de segundo plano do Android.
@@ -189,6 +196,12 @@ class MicService : Service() {
         const val EXTRA_MONITOR = "monitor_mic"
         private const val PREF_MONITOR = "monitor_mic"
         private const val MONITOR_GAIN = 0.5f
+        // Diagnóstico persistido (fix 10): a tela lê o último RMS
+        // das preferências, sem depender do broadcast chegar.
+        private const val PREF_DIAG_RMS = "diag_rms"
+        private const val PREF_DIAG_ROUTE = "diag_route"
+        private const val PREF_DIAG_MODE = "diag_mode"
+        private const val PREF_DIAG_TS = "diag_ts"
         // Diagnóstico do microfone (Parte 9, fix 8): a tela do app
         // mostra ao vivo se o microfone está captando (RMS), a rota,
         // se está travado e o modo — sem precisar de logcat. O
@@ -246,6 +259,10 @@ class MicService : Service() {
     // Nível da captura (RMS 0..1, suavizado) — diagnóstico
     // (fix 7): prova se o AudioRecord está captando de verdade.
     @Volatile private var captureRms: Float = 0f
+    // Fonte de captura em uso (fix 10): o diagnóstico de 1 s
+    // mostra qual fonte o AudioRecord usa de fato. -1 = nenhuma
+    // inicializou.
+    @Volatile private var captureSource: Int = -1
     // Monitoramento do microfone (Parte 9, fix 5): "Ouvir minha
     // voz" — ligado na tela do app, desligado por padrão. O último
     // quadro do microfone (mono, 240 amostras, já com ganho) fica
@@ -593,6 +610,17 @@ class MicService : Service() {
         else -> "tipo $type"
     }
 
+    /** Nome da fonte de captura, para o diagnóstico (fix 10). */
+    private fun audioSourceName(source: Int): String = when (source) {
+        MediaRecorder.AudioSource.MIC -> "MIC"
+        MediaRecorder.AudioSource.CAMCORDER -> "CAMCORDER"
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "VOICE_COMMUNICATION"
+        MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE_RECOGNITION"
+        MediaRecorder.AudioSource.UNPROCESSED -> "UNPROCESSED"
+        -1 -> "nenhuma"
+        else -> "fonte $source"
+    }
+
     /** Nome do modo de saída, para o diagnóstico do microfone. */
     private fun outputModeName(): String = when (outputMode) {
         OUTPUT_AUTO -> "automático"
@@ -932,34 +960,58 @@ class MicService : Service() {
                     Log.i(TAG, "Modo de música: sem AEC/supressão/ganho automático (som no fone, sem eco)")
                 }
                 var lastHeartbeat = System.currentTimeMillis() - 1000
-                var lastCaptureLog = System.currentTimeMillis() - 5000
                 var lastDiag = System.currentTimeMillis() - 1000
+                // Diagnóstico de 1 s (fix 10): agregados do último
+                // segundo — provam onde a voz se perde.
+                var diagFrames = 0
+                var diagSilentFrames = 0
+                var diagLastRead = 0
+                var lastRawRms = 0f
+                var lastRawPeak = 0f
+                var lastGainRms = 0f
+                var lastGain = 0f
+                var lastDuck = 0f
                 var sendFailures = 0
                 var readErrors = 0
                 var recordDead = false
                 try {
                     record.startRecording()
-                    Log.i(TAG, "Captura iniciada (ganho ${MIC_GAIN}x, ${if (music) "sem ducking (música)" else "ducking ativo"})")
+                    Log.i(TAG, "Captura iniciada (fonte=${audioSourceName(captureSource)} minBuf=$minBuf ganho ${MIC_GAIN}x, ${if (music) "sem ducking (música)" else "ducking ativo"}; AudioRecord state=${record.state} recordingState=${record.recordingState})")
                     while (running && !recordDead && isMusicMode() == music) {
                         val read = record.read(pcm, 0, pcm.size)
-                        // Diagnóstico ao vivo do microfone (fix 8,
-                        // fix 9): a tela do app mostra RMS, rota e
-                        // modo 1x por segundo — dá para ver na hora
-                        // se o microfone está captando, sem logcat.
-                        // Fica ANTES do teste de leitura: se o
-                        // AudioRecord não traz quadro (read <= 0),
-                        // a tela mostra RMS 0.0000 em vez de ficar
-                        // em "---" para sempre.
+                        // Diagnóstico de 1 s (fix 10): prova onde a
+                        // voz se perde — fonte, estado do
+                        // AudioRecord, amostras lidas, RMS cru e
+                        // com ganho, silêncio, rota de captura,
+                        // ducking e envios. Vai para o logcat E
+                        // para a tela (broadcast explícito + salvo
+                        // em preferências, para a tela não depender
+                        // do broadcast chegar).
                         val diagNow = System.currentTimeMillis()
                         if (diagNow - lastDiag >= 1000) {
-                            val routedCap = runCatching { record.routedDevice?.type }.getOrNull()
+                            val routedCap = runCatching { record.routedDevice }.getOrNull()
+                            val routeName = routeTypeName(routedCap?.type)
+                            val capName = routedCap?.productName?.toString() ?: "?"
                             sendBroadcast(Intent(ACTION_MIC_DIAG)
+                                .setPackage(packageName)
                                 .putExtra(EXTRA_DIAG_RMS, captureRms)
-                                .putExtra(EXTRA_DIAG_ROUTE, routeTypeName(routedCap))
+                                .putExtra(EXTRA_DIAG_ROUTE, routeName)
                                 .putExtra(EXTRA_DIAG_GATED, false)
                                 .putExtra(EXTRA_DIAG_MODE, outputModeName()))
+                            runCatching {
+                                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                                    .putFloat(PREF_DIAG_RMS, captureRms)
+                                    .putString(PREF_DIAG_ROUTE, routeName)
+                                    .putString(PREF_DIAG_MODE, outputModeName())
+                                    .putLong(PREF_DIAG_TS, diagNow)
+                                    .apply()
+                            }
+                            Log.i(TAG, "diag mic 1s: fonte=${audioSourceName(captureSource)} state=${record.state} recState=${record.recordingState} read=$diagLastRead quadros=$diagFrames silêncio=$diagSilentFrames rmsCru=${"%.4f".format(lastRawRms)} picoCru=${"%.4f".format(lastRawPeak)} rmsGanho=${"%.4f".format(lastGainRms)} ganho=${"%.2f".format(lastGain)} duck=${"%.2f".format(lastDuck)} nívelRepr=${"%.4f".format(playbackLevel)} rotaCap=$routeName ($capName) enviosFalhados=$sendFailures")
+                            diagFrames = 0
+                            diagSilentFrames = 0
                             lastDiag = diagNow
                         }
+                        diagLastRead = read
                         if (read <= 0) {
                             if (read < 0) {
                                 readErrors++
@@ -974,30 +1026,38 @@ class MicService : Service() {
                         // Ganho de software + ducking contra o retorno
                         // (só no caminho de voz: no modo de música o
                         // som vai para o fone, sem eco no microfone).
-                        val gain = if (music) {
-                            MIC_GAIN
+                        val duck = if (music) {
+                            1.0f
                         } else {
                             val level = playbackLevel
-                            val duck = if (level <= DUCK_THRESHOLD) 1.0f
+                            if (level <= DUCK_THRESHOLD) 1.0f
                                 else (DUCK_THRESHOLD / level).coerceIn(DUCK_MIN, 1.0f)
-                            MIC_GAIN * duck
                         }
+                        val gain = MIC_GAIN * duck
+                        lastGain = gain
+                        lastDuck = duck
                         // Converte os 240 shorts lidos para bytes s16le.
                         // Se a leitura vier curta, completa com silêncio (não envia quadro parcial).
                         if (read < pcm.size) {
                             for (i in read until pcm.size) pcm[i] = 0
                         }
-                        // Diagnóstico (fix 7): RMS da captura crua —
-                        // prova se o AudioRecord está captando de
-                        // verdade. Se for ~0 com música pausada e
+                        // Diagnóstico (fix 7, fix 10): RMS da captura
+                        // crua — prova se o AudioRecord está captando
+                        // de verdade. Se for ~0 com música pausada e
                         // falando, a captura está morta.
                         var sumSqRaw = 0.0
+                        var peakRaw = 0f
                         for (s in pcm) {
                             val v = s / 32768.0
                             sumSqRaw += v * v
+                            val a = kotlin.math.abs(v).toFloat()
+                            if (a > peakRaw) peakRaw = a
                         }
-                        captureRms = captureRms * 0.9f +
-                            kotlin.math.sqrt(sumSqRaw / pcm.size.coerceAtLeast(1)).toFloat() * 0.1f
+                        lastRawRms = kotlin.math.sqrt(sumSqRaw / pcm.size.coerceAtLeast(1)).toFloat()
+                        lastRawPeak = peakRaw
+                        captureRms = captureRms * 0.9f + lastRawRms * 0.1f
+                        diagFrames++
+                        if (peakRaw == 0f) diagSilentFrames++
                         // Guarda o quadro com ganho (mono) para o
                         // monitoramento "Ouvir minha voz" (Parte 9,
                         // fix 5): a reprodução mistura ele na saída.
@@ -1011,6 +1071,14 @@ class MicService : Service() {
                             bytes[i * 2] = (v and 0xFF).toByte()
                             bytes[i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
                         }
+                        // RMS depois do ganho (fix 10): o que de fato
+                        // vai no quadro enviado.
+                        var sumSqGain = 0.0
+                        for (v in gained) {
+                            val g = v / 32768.0
+                            sumSqGain += g * g
+                        }
+                        lastGainRms = kotlin.math.sqrt(sumSqGain / gained.size.coerceAtLeast(1)).toFloat()
                         lastMicFrame = gained
                         runCatching { sender.sendAudio(bytes) }
                             .onSuccess { sendFailures = 0 }
@@ -1027,11 +1095,6 @@ class MicService : Service() {
                         if (now - lastHeartbeat >= 1000) {
                             runCatching { sender.sendHeartbeat() }
                             lastHeartbeat = now
-                        }
-                        if (now - lastCaptureLog >= 5000) {
-                            val routedCap = runCatching { record.routedDevice?.type }.getOrNull()
-                            Log.i(TAG, "captura: rms=${"%.4f".format(captureRms)} rota=${routeTypeName(routedCap)} fonte=${if (music) "música" else "voz"}")
-                            lastCaptureLog = now
                         }
                     }
                 } catch (e: Exception) {
@@ -1094,12 +1157,14 @@ class MicService : Service() {
                 minBuf * 2
             )
             if (record.state == AudioRecord.STATE_INITIALIZED) {
+                captureSource = source
                 Log.i(TAG, "Captura: fonte $source (${if (music) "música, sem SCO" else "voz"})")
                 return record
             }
             Log.w(TAG, "Captura: fonte $source não inicializou; tentando a próxima")
             record.release()
         }
+        captureSource = -1
         return null
     }
 

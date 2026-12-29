@@ -2,7 +2,7 @@
 
 Alvo de teste: **Samsung Galaxy M23 5G (SM-M236B/DS), Android 14, One UI 6.1**.
 PC: Linux Mint 22.3, PipeWire 1.0.5, dispositivos virtuais da Parte 1 já criados.
-App versão **0.9.8** (a tela principal mostra "Versão 0.9.8").
+App versão **0.9.9** (a tela principal mostra "Versão 0.9.9").
 
 ## O que a Parte 9 faz
 
@@ -502,6 +502,46 @@ voz tem que sair no `voice2sound-mic`; com música tocando, a
 voz tem que chegar sem a música dominar e sem chiado nem
 travamento; repita nos 4 modos (automático, fone, música e
 alto-falante).
+
+## Correção pós-teste da Parte 9 (0.9.9): diagnóstico da captura do microfone
+
+Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.8: o
+microfone continuou sem captar a voz em nenhum modo — e a tela
+continuou em "Mic: --", mesmo com a correção da 0.9.8 que devia
+mostrar 0.0000. O gravador de voz do próprio celular funciona
+(o microfone do celular está bom), então o problema é no app —
+mas a prova nunca foi observada: o log de 5 s do celular nunca
+foi coletado e o mostrador da tela não funciona. A comparação
+desde a Parte 7 (quando o microfone funcionava perfeitamente)
+até hoje mostrou que o caminho de captura cresceu muito
+(roteamento de saída, efeitos, ganho + ducking, monitoramento,
+verificação de rota, medidores) sem que nenhum dos passos
+quebrasse a fiação por si só — por isso o diagnóstico virou
+prova, em vez de outra correção no escuro:
+
+- **Logcat de 1 s na captura.** A cada segundo, uma linha
+  `diag mic 1s:` com fonte em uso, estado do AudioRecord,
+  amostras lidas, quadros e quadros em silêncio no segundo, RMS
+  cru e pico cru, RMS com ganho, ganho e ducking, nível da
+  reprodução, rota de captura (tipo + nome do dispositivo) e
+  envios falhados. Com a música pausada e falando, o RMS cru
+  tem que subir; se ficar ~0, a captura está morta; se subir e
+  a voz não chegar no PC, a perda está depois da captura.
+- **A tela "Mic:" agora mostra o RMS real sem depender do
+  broadcast.** O broadcast do diagnóstico é explícito e o valor
+  fica salvo em preferências; a tela lê as preferências 1x por
+  segundo e mostra o RMS medido no celular. "Mic: --" só aparece
+  se nenhum diagnóstico chegou ainda.
+
+O que conferir no teste: aplique o patch, rebuild o APK e
+confirme "Versão 0.9.9" na tela; rode o full-duplex com a música
+pausada e fale — o "Mic: RMS" tem que subir na tela; num segundo
+terminal, rode `adb logcat -s Voice2SoundMic` e procure as linhas
+`diag mic 1s:` — com a música pausada e falando, `rmsCru` tem
+que subir e `rotaCap` tem que mostrar o microfone embutido (e
+não o do fone Bluetooth); se `rmsCru` ficar ~0 falando, a
+captura está morta no celular; se subir e a voz não sair no
+`voice2sound-mic`, a perda está depois da captura.
 
 ## 1. Preparar o PC (s-mint)
 

@@ -8,6 +8,9 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
@@ -56,6 +59,12 @@ class MainActivity : AppCompatActivity() {
         // Monitoramento do microfone (Parte 9, fix 5): "Ouvir minha
         // voz" — salvo em preferências, como o modo de saída.
         private const val PREF_MONITOR = "monitor_mic"
+        // Diagnóstico persistido (fix 10): as chaves têm que ser
+        // iguais às do MicService.
+        private const val PREF_DIAG_RMS = "diag_rms"
+        private const val PREF_DIAG_ROUTE = "diag_route"
+        private const val PREF_DIAG_MODE = "diag_mode"
+        private const val PREF_DIAG_TS = "diag_ts"
     }
 
     private lateinit var hostInput: EditText
@@ -66,6 +75,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var outputSpinner: Spinner
     private lateinit var monitorSwitch: Switch
     private var running = false
+    // Leitura do diagnóstico salvo (fix 10): a tela não depende
+    // só do broadcast chegar — lê as preferências 1x por segundo.
+    private val diagHandler = Handler(Looper.getMainLooper())
+    private var diagPolling = false
+    private val diagPollRunnable = object : Runnable {
+        override fun run() {
+            if (!diagPolling) return
+            showMicDiagFromPrefs()
+            diagHandler.postDelayed(this, 1000)
+        }
+    }
 
     /** Recebe do serviço a saída em uso e mostra na tela. */
     private val outputReceiver = object : BroadcastReceiver() {
@@ -88,11 +108,26 @@ class MainActivity : AppCompatActivity() {
             val route = intent.getStringExtra(MicService.EXTRA_DIAG_ROUTE) ?: "?"
             val gated = intent.getBooleanExtra(MicService.EXTRA_DIAG_GATED, false)
             val mode = intent.getStringExtra(MicService.EXTRA_DIAG_MODE) ?: "?"
+            Log.d("Voice2SoundMic", "diag recebido: rms=$rms rota=$route modo=$mode")
             micDiagText.text =
                 "Mic: RMS %.4f · rota: %s · travado: %s · modo: %s".format(
                     rms, route, if (gated) "sim" else "não", mode
                 )
         }
+    }
+
+    /** Mostra o RMS medido no celular (fix 10): lê o último
+     * diagnóstico salvo pelo serviço — a tela não depende mais só
+     * do broadcast chegar. Sem dado recente, mantém o texto. */
+    private fun showMicDiagFromPrefs() {
+        val prefs = prefs()
+        val ts = prefs.getLong(PREF_DIAG_TS, 0)
+        if (ts == 0L || System.currentTimeMillis() - ts > 5000) return
+        val rms = prefs.getFloat(PREF_DIAG_RMS, 0f)
+        val route = prefs.getString(PREF_DIAG_ROUTE, "?") ?: "?"
+        val mode = prefs.getString(PREF_DIAG_MODE, "?") ?: "?"
+        micDiagText.text =
+            "Mic: RMS %.4f · rota: %s · travado: não · modo: %s".format(rms, route, mode)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -177,10 +212,15 @@ class MainActivity : AppCompatActivity() {
             registerReceiver(micDiagReceiver, IntentFilter(MicService.ACTION_MIC_DIAG))
         }
         updateOutputText()
+        showMicDiagFromPrefs()
+        diagPolling = true
+        diagHandler.post(diagPollRunnable)
     }
 
     override fun onPause() {
         super.onPause()
+        diagPolling = false
+        diagHandler.removeCallbacks(diagPollRunnable)
         runCatching { unregisterReceiver(outputReceiver) }
         runCatching { unregisterReceiver(micDiagReceiver) }
     }
