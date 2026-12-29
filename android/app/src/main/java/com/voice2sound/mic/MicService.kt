@@ -69,6 +69,24 @@ import androidx.core.app.NotificationCompat
  * para falar e ouvir ao mesmo tempo. A tela mostra a saída em uso
  * (broadcast ACTION_OUTPUT_CHANGED).
  *
+ * Parte 9, fix 4 (Bluetooth só para ouvir — modo extra, para quem
+ * não tem microfone no fone): "Bluetooth (música)" usa o A2DP
+ * (estéreo, qualidade de música) só para ouvir, e o microfone do
+ * próprio celular para falar. O truque é o canal de captura: a
+ * fonte VOICE_COMMUNICATION abre o canal de voz do Bluetooth
+ * (SCO) e o Android troca o perfil de música para o de chamada —
+ * por isso o som caía para qualidade de ligação. As fontes MIC /
+ * CAMCORDER / UNPROCESSED, as mesmas que apps de gravação de
+ * vídeo usam, captam o microfone embutido sem acionar o SCO, então
+ * o A2DP continua ativo. Neste modo o microfone do fone NUNCA é
+ * usado (nunca abre SCO nem HFP), o AudioManager fica em
+ * MODE_NORMAL (não MODE_IN_COMMUNICATION) e a reprodução usa
+ * USAGE_MEDIA, para cair no A2DP. Sem som no alto-falante não há
+ * eco, então o AEC e o ducking do microfone são desligados neste
+ * modo. O celular precisa ficar perto da boca. Se nenhum fone
+ * A2DP estiver conectado, a saída cai para o alto-falante e a tela
+ * mostra isso.
+ *
  * O foreground service (tipos microphone + mediaPlayback) e o
  * WakeLock parcial (Parte 9) mantêm captura e reprodução com a
  * tela apagada, dentro das regras de segundo plano do Android.
@@ -116,6 +134,10 @@ class MicService : Service() {
         const val OUTPUT_BLUETOOTH = 1
         const val OUTPUT_SPEAKER = 2
         const val OUTPUT_WIRED = 3
+        // Modo extra (Parte 9, fix 4): fone Bluetooth só para ouvir
+        // (A2DP, som de música) + microfone do celular. Não usa o
+        // microfone do fone nem abre o SCO/HFP.
+        const val OUTPUT_MUSIC = 4
         private const val PREF_OUTPUT_MODE = "output_mode"
         private const val PREF_LAST_OUTPUT = "last_output"
     }
@@ -135,6 +157,9 @@ class MicService : Service() {
     // Modo de saída escolhido pelo usuário (ver routeAudioOutput).
     @Volatile
     private var outputMode = OUTPUT_AUTO
+    // Modo "Bluetooth (música)" (Parte 9, fix 4): captura e
+    // reprodução mudam junto com ele, com o app rodando.
+    private fun isMusicMode(): Boolean = outputMode == OUTPUT_MUSIC
     // Quadros descartados porque o AudioTrack estava cheio (escrita
     // não-bloqueante; adaptação de taxa — ver playbackLoop).
     @Volatile private var playbackDroppedFrames: Long = 0
@@ -219,7 +244,10 @@ class MicService : Service() {
     private fun setupAudioRouting() {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         audioManager = am
-        am.mode = AudioManager.MODE_IN_COMMUNICATION
+        // No modo de música o AudioManager fica em MODE_NORMAL (ver
+        // routeAudioOutput): o modo de comunicação é o que amarra a
+        // saída ao caminho de voz e ajuda a acionar o SCO.
+        if (!isMusicMode()) am.mode = AudioManager.MODE_IN_COMMUNICATION
         routeAudioOutput()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val cb = object : AudioDeviceCallback() {
@@ -290,6 +318,16 @@ class MicService : Service() {
      */
     private fun routeAudioOutput() {
         val am = audioManager ?: return
+        // Modo "Bluetooth (música)" (Parte 9, fix 4): não usa o
+        // caminho de voz — ver routeMusicOutput.
+        if (isMusicMode()) {
+            routeMusicOutput(am)
+            return
+        }
+        // Voltando do modo de música (ou primeira vez): o caminho
+        // de voz precisa do modo de comunicação, que o modo de
+        // música tinha deixado em MODE_NORMAL.
+        am.mode = AudioManager.MODE_IN_COMMUNICATION
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val devices = am.availableCommunicationDevices
             val preferred: AudioDeviceInfo? = when (outputMode) {
@@ -347,6 +385,58 @@ class MicService : Service() {
                     announceOutput("alto-falante")
                 }
             }
+        }
+    }
+
+    /**
+     * Saída "Bluetooth (música)" (Parte 9, fix 4 — modo extra).
+     *
+     * O fone só ouve, em A2DP (estéreo, qualidade de música); o
+     * microfone é o do celular (fonte MIC, ver captureLoop) e o
+     * do fone nunca é usado. Para o A2DP não cair para o HFP, nada
+     * aqui pode pedir o caminho de voz: o AudioManager fica em
+     * MODE_NORMAL, nenhum dispositivo de comunicação é escolhido
+     * e o SCO é desligado se estava ligado. A reprodução usa
+     * USAGE_MEDIA (ver playbackLoop), que é o caminho de mídia e
+     * cai no A2DP sozinho quando o fone está conectado. Sem fone
+     * A2DP conectado, o som vai para o alto-falante e a tela mostra
+     * isso — o modo continua valendo e o fone assume sozinho quando
+     * conectar (o AudioDeviceCallback re-roteia).
+     *
+     * Ressalva honesta: nada aqui garante que o A2DP fique ativo —
+     * é o sistema que decide a rota de mídia. O que este modo
+     * garante é não pedir o SCO: sem SCO, não há motivo para o
+     * sistema trocar para o HFP. Se em algum aparelho o A2DP cair
+     * mesmo assim, o log mostra "A2DP: não" e o som fica no
+     * alto-falante; o teste no s-mint é o que confirma.
+     */
+    private fun routeMusicOutput(am: AudioManager) {
+        runCatching {
+            am.mode = AudioManager.MODE_NORMAL
+            @Suppress("DEPRECATION")
+            runCatching {
+                am.stopBluetoothSco()
+                am.isBluetoothScoOn = false
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { am.clearCommunicationDevice() }
+            }
+        }
+        val a2dpConnected = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                    .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+            } else {
+                @Suppress("DEPRECATION")
+                am.isBluetoothA2dpOn
+            }
+        }.getOrDefault(false)
+        if (a2dpConnected) {
+            Log.i(TAG, "Saída de áudio: Bluetooth (música, A2DP) — microfone do celular")
+            announceOutput("Bluetooth (música)")
+        } else {
+            Log.w(TAG, "Modo Bluetooth (música) sem fone A2DP conectado (A2DP: não); usando o alto-falante até o fone conectar")
+            announceOutput("alto-falante (música: sem fone A2DP)")
         }
     }
 
@@ -416,20 +506,98 @@ class MicService : Service() {
             Log.e(TAG, "AudioTrack não suportado neste aparelho (minBuffer=$minBuf)")
             return
         }
+        try {
+            while (running) {
+                val music = isMusicMode()
+                val track = buildPlaybackTrack(minBuf, music)
+                if (track == null) {
+                    try { Thread.sleep(500) } catch (_: InterruptedException) { return }
+                    continue
+                }
+                val receiver = UdpAudioReceiver(4051, host, pcPort) { frame ->
+                    // Nível da reprodução para o ducking do microfone
+                    // (correção da Parte 9, fix 2): RMS do quadro, suavizado.
+                    var sumSq = 0.0
+                    for (s in frame) {
+                        val v = s / 32768.0
+                        sumSq += v * v
+                    }
+                    val rms = kotlin.math.sqrt(sumSq / frame.size.coerceAtLeast(1)).toFloat()
+                    playbackLevel = playbackLevel * 0.8f + rms * 0.2f
+                    // Escrita não-bloqueante (correção da Parte 9): nunca
+                    // trava a thread de recepção; o que não coube é
+                    // descartado em vez de enfileirar.
+                    val written = track.write(frame, 0, frame.size, AudioTrack.WRITE_NON_BLOCKING)
+                    if (written < 0) {
+                        Log.w(TAG, "AudioTrack.write retornou $written")
+                        playbackDroppedFrames++
+                    } else if (written < frame.size) {
+                        playbackDroppedFrames++
+                    }
+                }.also { audioReceiver = it }
+                try {
+                    // Correção da Parte 9, fix 2: volume da reprodução em
+                    // 0.9 — tira um pouco do ganho do loop acústico
+                    // (alto-falante -> microfone -> PC -> celular) sem o som
+                    // ficar baixo; o resto do retorno é tratado pelo AEC e
+                    // pelo ducking do microfone.
+                    track.setVolume(0.9f)
+                    track.play()
+                    receiver.start()
+                    Log.i(TAG, "Reprodução iniciada (escutando :4051, PC em $host:$pcPort, modo=${if (music) "música (A2DP)" else "voz"})")
+                    var lastLog = System.currentTimeMillis()
+                    while (running && isMusicMode() == music) {
+                        Thread.sleep(200)
+                        val now = System.currentTimeMillis()
+                        if (now - lastLog >= 5000) {
+                            Log.i(TAG, "reprodução: rx=${receiver.received} plc=${receiver.plcFrames} descartados_atraso=${receiver.lateDrops} descartados_track=$playbackDroppedFrames")
+                            lastLog = now
+                        }
+                    }
+                    if (running) {
+                        Log.i(TAG, "Modo de saída mudou; recriando a reprodução")
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Erro na reprodução: ${e.message}", e)
+                } finally {
+                    receiver.stop()
+                    runCatching { track.stop() }
+                    track.release()
+                    Log.i(TAG, "Reprodução encerrada")
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Erro na reprodução: ${e.message}", e)
+        }
+    }
+
+    /** Cria o AudioTrack de reprodução. No modo de música usa o
+     * caminho de mídia (USAGE_MEDIA), que cai no A2DP do fone;
+     * nos outros modos usa o caminho de voz (ver playbackLoop).
+     * Devolve nulo se o track não inicializar. */
+    private fun buildPlaybackTrack(minBuf: Int, music: Boolean): AudioTrack? {
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    // Correção da Parte 9: volta para
-                    // USAGE_VOICE_COMMUNICATION (antes USAGE_MEDIA).
-                    // No modo mídia o AEC do hardware não tinha a
-                    // reprodução como referência e o microfone
-                    // realimentava o alto-falante (apito infinito).
-                    // No caminho de voz o AEC cancela o eco; o
-                    // roteamento para o viva-voz é feito pelo
+                    // Correção da Parte 9: no caminho de voz volta
+                    // para USAGE_VOICE_COMMUNICATION (antes
+                    // USAGE_MEDIA). No modo mídia o AEC do hardware
+                    // não tinha a reprodução como referência e o
+                    // microfone realimentava o alto-falante (apito
+                    // infinito). No caminho de voz o AEC cancela o
+                    // eco; o roteamento para o viva-voz é feito pelo
                     // AudioManager (ver routeAudioOutput), então o
                     // som sai no alto-falante, não no ouvido.
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    // No modo de música (fix 4) é USAGE_MEDIA: é o
+                    // caminho de mídia, que cai no A2DP do fone.
+                    .setUsage(
+                        if (music) AudioAttributes.USAGE_MEDIA
+                        else AudioAttributes.USAGE_VOICE_COMMUNICATION
+                    )
+                    .setContentType(
+                        if (music) AudioAttributes.CONTENT_TYPE_MUSIC
+                        else AudioAttributes.CONTENT_TYPE_SPEECH
+                    )
                     .build()
             )
             .setAudioFormat(
@@ -446,56 +614,9 @@ class MicService : Service() {
         if (track.state != AudioTrack.STATE_INITIALIZED) {
             Log.e(TAG, "AudioTrack não inicializou")
             track.release()
-            return
+            return null
         }
-        val receiver = UdpAudioReceiver(4051, host, pcPort) { frame ->
-            // Nível da reprodução para o ducking do microfone
-            // (correção da Parte 9, fix 2): RMS do quadro, suavizado.
-            var sumSq = 0.0
-            for (s in frame) {
-                val v = s / 32768.0
-                sumSq += v * v
-            }
-            val rms = kotlin.math.sqrt(sumSq / frame.size.coerceAtLeast(1)).toFloat()
-            playbackLevel = playbackLevel * 0.8f + rms * 0.2f
-            // Escrita não-bloqueante (correção da Parte 9): nunca
-            // trava a thread de recepção; o que não coube é
-            // descartado em vez de enfileirar.
-            val written = track.write(frame, 0, frame.size, AudioTrack.WRITE_NON_BLOCKING)
-            if (written < 0) {
-                Log.w(TAG, "AudioTrack.write retornou $written")
-                playbackDroppedFrames++
-            } else if (written < frame.size) {
-                playbackDroppedFrames++
-            }
-        }.also { audioReceiver = it }
-        try {
-            // Correção da Parte 9, fix 2: volume da reprodução em
-            // 0.9 — tira um pouco do ganho do loop acústico
-            // (alto-falante -> microfone -> PC -> celular) sem o som
-            // ficar baixo; o resto do retorno é tratado pelo AEC e
-            // pelo ducking do microfone.
-            track.setVolume(0.9f)
-            track.play()
-            receiver.start()
-            Log.i(TAG, "Reprodução iniciada (escutando :4051, PC em $host:$pcPort)")
-            var lastLog = System.currentTimeMillis()
-            while (running) {
-                Thread.sleep(200)
-                val now = System.currentTimeMillis()
-                if (now - lastLog >= 5000) {
-                    Log.i(TAG, "reprodução: rx=${receiver.received} plc=${receiver.plcFrames} descartados_atraso=${receiver.lateDrops} descartados_track=$playbackDroppedFrames")
-                    lastLog = now
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Erro na reprodução: ${e.message}", e)
-        } finally {
-            receiver.stop()
-            runCatching { track.stop() }
-            track.release()
-            Log.i(TAG, "Reprodução encerrada")
-        }
+        return track
     }
 
     /**
@@ -524,6 +645,14 @@ class MicService : Service() {
      * de envio depois de muitos envios falhados seguidos (ex.:
      * Wi-Fi caiu e o socket ficou preso à interface antiga) — a
      * captura volta sozinha, sem parar e iniciar pelo app.
+     *
+     * Parte 9, fix 4 (Bluetooth só para ouvir): no modo de música
+     * a fonte é MIC (microfone embutido, sem processamento de voz
+     * e sem acionar o SCO — o canal que apps de gravação de vídeo
+     * usam), com fallback para CAMCORDER; o AEC e o ducking ficam
+     * desligados, porque o som vai para o fone e não há eco no
+     * microfone. Se o modo mudar com o app rodando, o AudioRecord
+     * é recriado com a fonte nova.
      */
     private fun captureLoop(host: String, port: Int) {
         val minBuf = AudioRecord.getMinBufferSize(
@@ -541,39 +670,44 @@ class MicService : Service() {
         val bytes = ByteArray(UdpMicSender.FRAME_BYTES_MONO)
         try {
             while (running) {
-                val record = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    UdpMicSender.SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2
-                )
-                if (record.state != AudioRecord.STATE_INITIALIZED) {
+                val music = isMusicMode()
+                val record = createCaptureRecord(minBuf, music)
+                if (record == null) {
                     Log.e(TAG, "AudioRecord não inicializou (permissão de microfone?)")
-                    record.release()
-                    Thread.sleep(500)
+                    try { Thread.sleep(500) } catch (_: InterruptedException) { return }
                     continue
                 }
-                // Efeitos da sessão de captura: AEC ligado, supressão
-                // de ruído e ganho automático desligados (ver acima).
-                // Cada um pode não existir no aparelho (create nulo).
-                val sessionId = record.audioSessionId
-                val aec = AcousticEchoCanceler.create(sessionId)
-                if (aec != null) {
-                    runCatching { aec.enabled = true }
-                    Log.i(TAG, "Cancelador de eco: disponível, enabled=${aec.enabled}")
+                // Efeitos da sessão de captura (só no caminho de
+                // voz): AEC ligado, supressão de ruído e ganho
+                // automático desligados (ver acima). Cada um pode
+                // não existir no aparelho (create nulo). No modo de
+                // música não há efeitos: o som vai para o fone,
+                // não para o alto-falante, então não há eco para
+                // cancelar.
+                var aec: AcousticEchoCanceler? = null
+                var ns: NoiseSuppressor? = null
+                var agc: AutomaticGainControl? = null
+                if (!music) {
+                    val sessionId = record.audioSessionId
+                    aec = AcousticEchoCanceler.create(sessionId)
+                    if (aec != null) {
+                        runCatching { aec.enabled = true }
+                        Log.i(TAG, "Cancelador de eco: disponível, enabled=${aec.enabled}")
+                    } else {
+                        Log.w(TAG, "Cancelador de eco: não disponível neste aparelho")
+                    }
+                    ns = NoiseSuppressor.create(sessionId)
+                    if (ns != null) {
+                        runCatching { ns.enabled = false }
+                        Log.i(TAG, "Supressão de ruído: disponível, desligada (enabled=${ns.enabled})")
+                    }
+                    agc = AutomaticGainControl.create(sessionId)
+                    if (agc != null) {
+                        runCatching { agc.enabled = false }
+                        Log.i(TAG, "Ganho automático: disponível, desligado (enabled=${agc.enabled})")
+                    }
                 } else {
-                    Log.w(TAG, "Cancelador de eco: não disponível neste aparelho")
-                }
-                val ns = NoiseSuppressor.create(sessionId)
-                if (ns != null) {
-                    runCatching { ns.enabled = false }
-                    Log.i(TAG, "Supressão de ruído: disponível, desligada (enabled=${ns.enabled})")
-                }
-                val agc = AutomaticGainControl.create(sessionId)
-                if (agc != null) {
-                    runCatching { agc.enabled = false }
-                    Log.i(TAG, "Ganho automático: disponível, desligado (enabled=${agc.enabled})")
+                    Log.i(TAG, "Modo de música: sem AEC/supressão/ganho automático (som no fone, sem eco)")
                 }
                 var lastHeartbeat = System.currentTimeMillis() - 1000
                 var sendFailures = 0
@@ -581,8 +715,8 @@ class MicService : Service() {
                 var recordDead = false
                 try {
                     record.startRecording()
-                    Log.i(TAG, "Captura iniciada (ganho ${MIC_GAIN}x, ducking ativo)")
-                    while (running && !recordDead) {
+                    Log.i(TAG, "Captura iniciada (ganho ${MIC_GAIN}x, ${if (music) "sem ducking (música)" else "ducking ativo"})")
+                    while (running && !recordDead && isMusicMode() == music) {
                         val read = record.read(pcm, 0, pcm.size)
                         if (read <= 0) {
                             if (read < 0) {
@@ -595,11 +729,17 @@ class MicService : Service() {
                             continue
                         }
                         readErrors = 0
-                        // Ganho de software + ducking contra o retorno.
-                        val level = playbackLevel
-                        val duck = if (level <= DUCK_THRESHOLD) 1.0f
-                            else (DUCK_THRESHOLD / level).coerceIn(DUCK_MIN, 1.0f)
-                        val gain = MIC_GAIN * duck
+                        // Ganho de software + ducking contra o retorno
+                        // (só no caminho de voz: no modo de música o
+                        // som vai para o fone, sem eco no microfone).
+                        val gain = if (music) {
+                            MIC_GAIN
+                        } else {
+                            val level = playbackLevel
+                            val duck = if (level <= DUCK_THRESHOLD) 1.0f
+                                else (DUCK_THRESHOLD / level).coerceIn(DUCK_MIN, 1.0f)
+                            MIC_GAIN * duck
+                        }
                         // Converte os 240 shorts lidos para bytes s16le.
                         // Se a leitura vier curta, completa com silêncio (não envia quadro parcial).
                         if (read < pcm.size) {
@@ -639,6 +779,9 @@ class MicService : Service() {
                     runCatching { agc?.release() }
                     record.release()
                 }
+                if (running && !recordDead && isMusicMode() != music) {
+                    Log.i(TAG, "Modo de saída mudou; recriando a captura")
+                }
                 if (running && recordDead) {
                     try { Thread.sleep(500) } catch (_: InterruptedException) { return }
                 }
@@ -650,6 +793,42 @@ class MicService : Service() {
             running = false
             Log.i(TAG, "Captura encerrada")
         }
+    }
+
+    /**
+     * Cria o AudioRecord de captura. No modo de música usa a fonte
+     * MIC (microfone embutido, sem processamento de voz e sem
+     * acionar o SCO do Bluetooth — é o canal que apps de gravação
+     * de vídeo usam, por isso o A2DP continua ativo); se o MIC não
+     * inicializar, tenta CAMCORDER, que também não aciona o SCO.
+     * Nos outros modos continua VOICE_COMMUNICATION (com o AEC do
+     * hardware). Devolve nulo se nenhuma fonte inicializar.
+     */
+    private fun createCaptureRecord(minBuf: Int, music: Boolean): AudioRecord? {
+        val sources = if (music) {
+            listOf(
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.CAMCORDER
+            )
+        } else {
+            listOf(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+        }
+        for (source in sources) {
+            val record = AudioRecord(
+                source,
+                UdpMicSender.SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            )
+            if (record.state == AudioRecord.STATE_INITIALIZED) {
+                Log.i(TAG, "Captura: fonte $source (${if (music) "música, sem SCO" else "voz"})")
+                return record
+            }
+            Log.w(TAG, "Captura: fonte $source não inicializou; tentando a próxima")
+            record.release()
+        }
+        return null
     }
 
     private fun createNotificationChannel() {

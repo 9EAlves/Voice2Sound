@@ -221,6 +221,47 @@ fone capta a voz (fale a 30 cm do fone); com música tocando, não
 pode haver retorno; desconecte o fone com o app rodando — a saída
 tem que voltar sozinha para o alto-falante.
 
+## Bluetooth só para ouvir (0.9.4, modo extra)
+
+Para quem não tem microfone no fone (ou prefere o microfone do
+celular): "Bluetooth (música)" usa o fone só para ouvir, em A2DP
+(estéreo, qualidade de música), e o microfone do próprio celular
+para falar. O microfone do fone nunca é usado neste modo.
+
+- **O canal do microfone é o truque.** A fonte
+  `VOICE_COMMUNICATION` abre o canal de voz do Bluetooth (SCO)
+  e o Android troca o perfil de música (A2DP) para o de chamada
+  (HFP) — é por isso que o som caía para qualidade de ligação.
+  As fontes `MIC` (com fallback para `CAMCORDER`) são as que os
+  apps de gravação de vídeo usam: captam o microfone embutido
+  sem acionar o SCO, então o A2DP continua ativo. Neste modo o
+  `AudioManager` fica em `MODE_NORMAL` (não
+  `MODE_IN_COMMUNICATION`), nenhum dispositivo de comunicação é
+  escolhido, o SCO é desligado se estava ligado e a reprodução
+  usa `USAGE_MEDIA` (caminho de mídia, que cai no A2DP).
+- **Sem eco para cancelar.** O som vai para o fone, não para o
+  alto-falante, então o AEC e o *ducking* do microfone ficam
+  desligados neste modo; o ganho continua fixo em 2x.
+- **Troca com o app rodando.** Trocar o modo recria a captura
+  (fonte nova) e a reprodução (uso novo) sem parar o serviço.
+  Sem fone A2DP conectado, o som vai para o alto-falante e a
+  tela mostra isso; quando o fone conectar, ele assume sozinho.
+  Se o fone desconectar no meio, a saída volta para o
+  alto-falante sem travar.
+- **Limite honesto.** Nada no app garante que o A2DP fique
+  ativo — a rota de mídia é decisão do sistema. O que o modo
+  garante é não pedir o SCO: sem SCO, não há motivo para o
+  sistema trocar para o HFP. Se em algum aparelho o A2DP cair
+  mesmo assim, o log mostra "A2DP: não" e o som fica no
+  alto-falante; o teste no s-mint é o que confirma.
+
+O que conferir no teste: pareie o fone, escolha "Bluetooth
+(música)" e confira que a música toca no fone com qualidade de
+música (estéreo, sem cair para som de chamada) e que a voz
+chega no Discord falando perto do celular; desconecte o fone
+com o app rodando — a saída tem que voltar sozinha para o
+alto-falante.
+
 ## 1. Preparar o PC (s-mint)
 
 ```bash

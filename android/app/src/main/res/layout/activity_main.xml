@@ -59,7 +59,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
-        android:text="Bluetooth usa o perfil de voz (HFP): sem retorno, mas som de chamada, não de música."
+        android:text="Bluetooth (fone): perfil de voz (HFP), sem retorno, mas som de chamada. Bluetooth (música): som de música no fone, microfone do celular — deixe o celular perto da boca."
         android:textSize="12sp" />
 
     <Button

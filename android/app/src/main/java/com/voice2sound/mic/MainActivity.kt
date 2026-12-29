@@ -30,6 +30,11 @@ import androidx.core.content.ContextCompat
  * e o serviço a aplica na hora, com o app rodando — a tela manda
  * só o modo novo para o serviço, sem reiniciar captura nem
  * reprodução.
+ *
+ * Parte 9, fix 4 (Bluetooth só para ouvir — modo extra, para quem
+ * não tem microfone no fone): "Bluetooth (música)" usa o A2DP só
+ * para ouvir e o microfone do celular para falar; a tela avisa
+ * que o celular precisa ficar perto da boca.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -77,9 +82,9 @@ class MainActivity : AppCompatActivity() {
         // PC com `hostname -I` ou nas configurações de Wi-Fi.
         portInput.setText("4052")
 
-        // Escolha da saída (Parte 9, fix 3): a ordem das opções
-        // tem que ser a mesma das constantes do MicService
-        // (OUTPUT_AUTO=0, BLUETOOTH=1, SPEAKER=2, WIRED=3).
+        // Escolha da saída (Parte 9, fix 3 e fix 4): a ordem das
+        // opções tem que ser a mesma das constantes do MicService
+        // (OUTPUT_AUTO=0, BLUETOOTH=1, SPEAKER=2, WIRED=3, MUSIC=4).
         val modes = resources.getStringArray(R.array.output_modes)
         outputSpinner.adapter =
             ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, modes)
@@ -92,7 +97,9 @@ class MainActivity : AppCompatActivity() {
                 // sem mudança, não há nada a aplicar.
                 if (position == outputMode()) return
                 saveOutputMode(position)
-                if (position == MicService.OUTPUT_BLUETOOTH && !hasBluetoothPermission()) {
+                // O modo Bluetooth (fone ou música) precisa da
+                // permissão para ver os dispositivos Bluetooth.
+                if ((position == MicService.OUTPUT_BLUETOOTH || position == MicService.OUTPUT_MUSIC) && !hasBluetoothPermission()) {
                     requestBluetoothPermission()
                     return
                 }
@@ -190,7 +197,7 @@ class MainActivity : AppCompatActivity() {
             )
             return
         }
-        if (outputMode() == MicService.OUTPUT_BLUETOOTH && !hasBluetoothPermission()) {
+        if ((outputMode() == MicService.OUTPUT_BLUETOOTH || outputMode() == MicService.OUTPUT_MUSIC) && !hasBluetoothPermission()) {
             requestBluetoothPermission()
             return
         }

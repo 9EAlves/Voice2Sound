@@ -1,13 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Voice2Sound Mic</string>
-    <!-- Opções da saída de áudio (Parte 9, fix 3): a ordem tem
-         que ser a mesma das constantes do MicService
-         (OUTPUT_AUTO=0, BLUETOOTH=1, SPEAKER=2, WIRED=3). -->
+    <!-- Opções da saída de áudio (Parte 9, fix 3 e fix 4): a ordem
+         tem que ser a mesma das constantes do MicService
+         (OUTPUT_AUTO=0, BLUETOOTH=1, SPEAKER=2, WIRED=3,
+         MUSIC=4). -->
     <string-array name="output_modes">
         <item>Automático</item>
         <item>Bluetooth (fone)</item>
         <item>Alto-falante</item>
         <item>Fone com fio</item>
+        <item>Bluetooth (música)</item>
     </string-array>
 </resources>
