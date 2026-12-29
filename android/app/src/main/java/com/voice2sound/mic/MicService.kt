@@ -87,6 +87,15 @@ import androidx.core.app.NotificationCompat
  * A2DP estiver conectado, a saída cai para o alto-falante e a tela
  * mostra isso.
  *
+ * Parte 9, fix 5 (microfone voltando no áudio do PC): no PC, o
+ * roteamento agora é explícito (ver `src/audio/routing.rs`) — o
+ * microfone do celular vai para o voice2sound-mic-sink e nunca
+ * para o speaker. Mas o Eduardo quer ouvir a própria voz como
+ * OPÇÃO, para testar a qualidade dela: o botão "Ouvir minha voz"
+ * na tela do app (e a flag `--monitor-mic` no PC) mistura o
+ * microfone na reprodução do celular, de propósito. Desligado por
+ * padrão: sem ele, a voz nunca aparece no áudio do celular.
+ *
  * O foreground service (tipos microphone + mediaPlayback) e o
  * WakeLock parcial (Parte 9) mantêm captura e reprodução com a
  * tela apagada, dentro das regras de segundo plano do Android.
@@ -140,6 +149,13 @@ class MicService : Service() {
         const val OUTPUT_MUSIC = 4
         private const val PREF_OUTPUT_MODE = "output_mode"
         private const val PREF_LAST_OUTPUT = "last_output"
+        // Monitoramento do microfone (Parte 9, fix 5): "Ouvir minha
+        // voz" — mistura a própria voz na reprodução do celular,
+        // para testar a qualidade dela. Desligado por padrão: sem
+        // ele, a voz nunca volta no áudio do celular.
+        const val EXTRA_MONITOR = "monitor_mic"
+        private const val PREF_MONITOR = "monitor_mic"
+        private const val MONITOR_GAIN = 0.5f
     }
 
     @Volatile
@@ -166,6 +182,14 @@ class MicService : Service() {
     // Nível da reprodução (RMS 0..1, suavizado) — a captura usa para
     // o ducking contra o retorno (correção da Parte 9, fix 2).
     @Volatile private var playbackLevel: Float = 0f
+    // Monitoramento do microfone (Parte 9, fix 5): "Ouvir minha
+    // voz" — ligado na tela do app, desligado por padrão. O último
+    // quadro do microfone (mono, 240 amostras, já com ganho) fica
+    // aqui para a reprodução misturar na saída do celular.
+    @Volatile
+    private var monitorMic = false
+    @Volatile
+    private var lastMicFrame: ShortArray? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -193,11 +217,19 @@ class MicService : Service() {
             intent.getIntExtra(EXTRA_OUTPUT_MODE, OUTPUT_AUTO)
         else prefs.getInt(PREF_OUTPUT_MODE, OUTPUT_AUTO)
         outputMode = mode
+        // Monitoramento do microfone (Parte 9, fix 5): a tela pode
+        // mandar só a troca do "Ouvir minha voz" com o serviço já
+        // rodando; vale na hora, sem reiniciar os loops.
+        val monitor = if (intent != null && intent.hasExtra(EXTRA_MONITOR))
+            intent.getBooleanExtra(EXTRA_MONITOR, false)
+        else prefs.getBoolean(PREF_MONITOR, false)
+        monitorMic = monitor
         prefs.edit().putString(PREF_HOST, host).putInt(PREF_PORT, port)
-            .putInt(PREF_OUTPUT_MODE, mode).apply()
+            .putInt(PREF_OUTPUT_MODE, mode).putBoolean(PREF_MONITOR, monitor).apply()
         startForeground(NOTIFICATION_ID, buildNotification(host, port))
         if (running) {
             routeAudioOutput()
+            Log.i(TAG, "Monitoramento do microfone: ${if (monitorMic) "ligado (sua voz volta no áudio do celular)" else "desligado"}")
             return START_STICKY
         }
         running = true
@@ -217,6 +249,7 @@ class MicService : Service() {
         // audio_out_port do PC; heartbeats voltam para a porta do PC).
         playbackThread = Thread({ playbackLoop(host, port) }, "v2s-pc-playback").also { it.start() }
         Log.i(TAG, "Captura iniciada -> $host:$port")
+        Log.i(TAG, "Monitoramento do microfone: ${if (monitorMic) "ligado (sua voz volta no áudio do celular)" else "desligado (padrão)"}")
         return START_STICKY
     }
 
@@ -524,6 +557,25 @@ class MicService : Service() {
                     }
                     val rms = kotlin.math.sqrt(sumSq / frame.size.coerceAtLeast(1)).toFloat()
                     playbackLevel = playbackLevel * 0.8f + rms * 0.2f
+                    // Monitoramento do microfone (Parte 9, fix 5):
+                    // "Ouvir minha voz" — mistura o último quadro do
+                    // microfone (mono -> estéreo, metade do volume)
+                    // no áudio do PC, para testar a qualidade da
+                    // voz. Desligado por padrão: sem ele, a voz
+                    // nunca volta no áudio do celular.
+                    if (monitorMic) {
+                        val mic = lastMicFrame
+                        if (mic != null) {
+                            val n = minOf(frame.size / 2, mic.size)
+                            for (i in 0 until n) {
+                                val m = (mic[i] * MONITOR_GAIN).toInt()
+                                frame[i * 2] = (frame[i * 2] + m)
+                                    .coerceIn(-32768, 32767).toShort()
+                                frame[i * 2 + 1] = (frame[i * 2 + 1] + m)
+                                    .coerceIn(-32768, 32767).toShort()
+                            }
+                        }
+                    }
                     // Escrita não-bloqueante (correção da Parte 9): nunca
                     // trava a thread de recepção; o que não coube é
                     // descartado em vez de enfileirar.
@@ -745,12 +797,18 @@ class MicService : Service() {
                         if (read < pcm.size) {
                             for (i in read until pcm.size) pcm[i] = 0
                         }
+                        // Guarda o quadro com ganho (mono) para o
+                        // monitoramento "Ouvir minha voz" (Parte 9,
+                        // fix 5): a reprodução mistura ele na saída.
+                        val gained = ShortArray(pcm.size)
                         for (i in pcm.indices) {
                             val v = (pcm[i] * gain).toInt()
                                 .coerceIn(-32768, 32767)
+                            gained[i] = v.toShort()
                             bytes[i * 2] = (v and 0xFF).toByte()
                             bytes[i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
                         }
+                        lastMicFrame = gained
                         runCatching { sender.sendAudio(bytes) }
                             .onSuccess { sendFailures = 0 }
                             .onFailure {

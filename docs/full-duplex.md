@@ -2,7 +2,7 @@
 
 Alvo de teste: **Samsung Galaxy M23 5G (SM-M236B/DS), Android 14, One UI 6.1**.
 PC: Linux Mint 22.3, PipeWire 1.0.5, dispositivos virtuais da Parte 1 já criados.
-App versão **0.9.3** (a tela principal mostra "Versão 0.9.3").
+App versão **0.9.5** (a tela principal mostra "Versão 0.9.5").
 
 ## O que a Parte 9 faz
 
@@ -262,17 +262,67 @@ chega no Discord falando perto do celular; desconecte o fone
 com o app rodando — a saída tem que voltar sozinha para o
 alto-falante.
 
+## Correção pós-teste da Parte 9 (0.9.5): microfone voltando no áudio do PC
+
+Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.4: o som do
+microfone estava saindo no áudio do celular. Não era retorno
+acústico (alto-falante → microfone) — era roteamento dentro do
+PC: o `--full-duplex` escreve o microfone do celular no sink
+**padrão** (`alsa:pipewire`), e o sink padrão no s-mint era o
+`voice2sound-speaker`. A voz entrava no mesmo sink de onde o PC
+captura o áudio para mandar de volta ao celular — a voz voltava
+no fone.
+
+- **Roteamento explícito, sem depender do padrão.** Depois de
+  abrir os streams, o PC move os **seus próprios** streams com
+  `pactl` (`src/audio/routing.rs`): a reprodução do microfone
+  vai para o `voice2sound-mic-sink` e a captura vem do
+  `voice2sound-speaker.monitor`. Só streams do próprio processo
+  (mesmo PID, com fallback no nome do binário) são movidos — o
+  player de música e os outros apps não são tocados. O
+  roteamento é revalidado a cada relatório (2 s), para cobrir
+  streams recriados após falha. Vale para `--full-duplex`,
+  `--android-mic` (só a saída) e `--pc-audio` (só a captura).
+  Se o `pactl` não existir ou os dispositivos virtuais não
+  estiverem criados, o app avisa no log e continua rodando como
+  antes — aí a rota tem que ser acertada à mão (ver seção 1).
+- **Proteção contra o loopback.** Se um stream nosso estiver no
+  speaker (ou a captura no monitor do mic-sink), o log avisa
+  que a voz estava voltando no áudio do celular e move na hora.
+- **Monitoramento como opção (não some).** O Eduardo quer ouvir
+  a própria voz para testar a qualidade dela — então o
+  comportamento não some, vira opção, desligada por padrão:
+  - No PC: flag `--monitor-mic` no `--full-duplex` — mistura o
+    microfone (metade do volume) no áudio do PC enviado ao
+    celular. O log mostra `monitor=on/off` a cada 2 s.
+  - No celular: botão "Ouvir minha voz" na tela do app — mistura
+    o microfone na reprodução do celular, valendo na hora, com o
+    app rodando. Desligado por padrão.
+  - Sem a opção, a voz **nunca** aparece no áudio do celular.
+
+O que conferir no teste: com música tocando, fale no microfone
+— a voz tem que chegar no Discord e **não** pode aparecer no
+áudio do fone; ligue o "Ouvir minha voz" (ou rode o PC com
+`--monitor-mic`) e confira que a sua voz passa a sair no fone,
+junto com a música; desligue e confira que ela some de novo.
+No log do PC, o roteamento tem que aparecer como "Roteamento
+explícito ativo" e nenhum aviso de loopback.
+
 ## 1. Preparar o PC (s-mint)
 
 ```bash
 cd ~/Voice2Sound
 # Dispositivos virtuais (se ainda não estiverem ativos):
 pactl list short sinks | grep voice2sound
-# O sink padrão é o do microfone: é para ele que o PC escreve a voz
-# do celular (o Discord lê a fonte voice2sound-mic, que é o remap
-# desse sink). A música NÃO vai para o sink padrão: escolha
+# A música vai para o voice2sound-speaker: escolha
 # Voice2Sound-Speaker como saída no próprio app de música
-# (pavucontrol ou as configurações do app).
+# (pavucontrol ou as configurações do app). O roteamento dos
+# streams do Voice2Sound agora é automático (correção 0.9.5):
+# o microfone do celular vai para o voice2sound-mic-sink e a
+# captura vem do voice2sound-speaker.monitor, sem depender do
+# sink/fonte padrão. Confira no log do PC a linha "Roteamento
+# explícito ativo". Se o pactl não estiver disponível, o manual
+# continua valendo:
 pactl set-default-sink voice2sound-mic-sink
 pactl set-default-source voice2sound-speaker.monitor
 hostname -I   # IP do PC, para digitar no celular
@@ -309,7 +359,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 No celular (Galaxy M23 5G, Android 14):
-1. Abra o app **Voice2Sound Mic** e confira **"Versão 0.9.3"** na tela.
+1. Abra o app **Voice2Sound Mic** e confira **"Versão 0.9.5"** na tela.
 2. Digite o IP do PC e a porta `4052`.
 3. Toque em **Iniciar** e permita o microfone quando pedir. Para usar
    o fone Bluetooth, pareie o fone antes, escolha "Bluetooth (fone)"
@@ -325,7 +375,12 @@ No celular (Galaxy M23 5G, Android 14):
 
 1. **As duas direções juntas, 5 min:** música audível no celular
    e voz do celular no Discord, ao mesmo tempo, sem cortes e sem
-   apito — com fone com fio e no alto-falante.
+   apito — com fone com fio e no alto-falante. **A voz não pode
+   aparecer no áudio do celular** (era o bug da 0.9.5): com música
+   tocando, fale no microfone e confira que você não se ouve no
+   fone; ligue o "Ouvir minha voz" (ou rode o PC com
+   `--monitor-mic`) e confira que a voz passa a sair no fone;
+   desligue e confira que ela some de novo.
 2. **Latência:** no log do PC, `ida~` < 100 ms nas duas direções
    e **estável** (não pode subir com o tempo: era esse o bug — o
    `rtt` foi de 3 ms a 765 ms em 3 min). Se `rtt` estiver alto,
@@ -361,9 +416,9 @@ do PC, então o simulado válido é o `--pc-audio` + `--udp-test`
 da Parte 8. Nesta VM de build o UDP é bloqueado
 (`Operation not permitted`), então testes de rede só valem no
 s-mint; aqui foram rodados `cargo check --tests` (0 warnings) e
-`cargo test` (34 passando, 3 novos: `UnderrunCounter`,
-`jitter_buffer_stays_bounded_when_sender_is_faster` e
-`jitter_buffer_resyncs_after_large_gap`).
+`cargo test` (41 passando, 7 novos: 6 de `routing` e 1 de
+`mix_monitor_frame`). O Kotlin só compila no s-mint (sem SDK
+Android nesta VM) — a sintaxe foi revisada com cuidado.
 
 ## Fora do escopo (próximas partes)
 

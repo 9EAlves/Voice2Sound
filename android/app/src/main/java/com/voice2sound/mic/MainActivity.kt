@@ -14,6 +14,7 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.Spinner
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -35,6 +36,12 @@ import androidx.core.content.ContextCompat
  * não tem microfone no fone): "Bluetooth (música)" usa o A2DP só
  * para ouvir e o microfone do celular para falar; a tela avisa
  * que o celular precisa ficar perto da boca.
+ *
+ * Parte 9, fix 5 (microfone voltando no áudio do PC): o botão
+ * "Ouvir minha voz" liga o monitoramento do microfone — a própria
+ * voz é misturada na reprodução do celular, para testar a
+ * qualidade dela. Desligado por padrão: sem ele, a voz nunca
+ * aparece no áudio do celular.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -46,6 +53,9 @@ class MainActivity : AppCompatActivity() {
         private const val PREFS_NAME = "voice2sound"
         private const val PREF_OUTPUT_MODE = "output_mode"
         private const val PREF_LAST_OUTPUT = "last_output"
+        // Monitoramento do microfone (Parte 9, fix 5): "Ouvir minha
+        // voz" — salvo em preferências, como o modo de saída.
+        private const val PREF_MONITOR = "monitor_mic"
     }
 
     private lateinit var hostInput: EditText
@@ -53,6 +63,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var outputText: TextView
     private lateinit var outputSpinner: Spinner
+    private lateinit var monitorSwitch: Switch
     private var running = false
 
     /** Recebe do serviço a saída em uso e mostra na tela. */
@@ -110,6 +121,16 @@ class MainActivity : AppCompatActivity() {
         }
         updateOutputText()
 
+        // Monitoramento do microfone (Parte 9, fix 5): "Ouvir minha
+        // voz" — desligado por padrão. Com o serviço rodando, a
+        // troca vale na hora; parado, vale no próximo Iniciar.
+        monitorSwitch = findViewById(R.id.switch_monitor)
+        monitorSwitch.isChecked = monitorMic()
+        monitorSwitch.setOnCheckedChangeListener { _, checked ->
+            saveMonitorMic(checked)
+            if (running) sendMonitor(checked)
+        }
+
         toggleButton.setOnClickListener {
             if (running) stopMic() else startMic()
         }
@@ -153,6 +174,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveOutputMode(mode: Int) {
         prefs().edit().putInt(PREF_OUTPUT_MODE, mode).apply()
+    }
+
+    private fun monitorMic(): Boolean =
+        prefs().getBoolean(PREF_MONITOR, false)
+
+    private fun saveMonitorMic(enabled: Boolean) {
+        prefs().edit().putBoolean(PREF_MONITOR, enabled).apply()
+    }
+
+    /** Manda só o monitoramento novo para o serviço, que aplica na
+     * hora, sem reiniciar captura nem reprodução. */
+    private fun sendMonitor(enabled: Boolean) {
+        val intent = Intent(this, MicService::class.java).apply {
+            putExtra(MicService.EXTRA_MONITOR, enabled)
+        }
+        startForegroundService(intent)
     }
 
     private fun updateOutputText() {
@@ -211,6 +248,7 @@ class MainActivity : AppCompatActivity() {
             putExtra(MicService.EXTRA_HOST, host)
             putExtra(MicService.EXTRA_PORT, port)
             putExtra(MicService.EXTRA_OUTPUT_MODE, outputMode())
+            putExtra(MicService.EXTRA_MONITOR, monitorMic())
         }
         startForegroundService(intent)
         running = true
