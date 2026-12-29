@@ -7,12 +7,17 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -26,18 +31,31 @@ import androidx.core.app.NotificationCompat
  * AudioTrack com PERFORMANCE_MODE_LOW_LATENCY, estéreo PCM s16le
  * 48 kHz, quadros de 5 ms (480 amostras = 960 bytes).
  *
- * Parte 9 — volume baixo corrigido: a reprodução usava
- * USAGE_VOICE_COMMUNICATION e o Android roteava o áudio para o
- * alto-falante do ouvido, no volume de ligação. Agora usa
- * USAGE_MEDIA + CONTENT_TYPE_MUSIC: sai no alto-falante do celular,
- * no volume de mídia. O microfone continua VOICE_COMMUNICATION
- * (AEC do hardware); os dois modos coexistem — o caminho do mic
- * mantém o cancelamento de eco, e a reprodução deixa de acionar o
- * roteamento de "em ligação". Troca conhecida: como a reprodução
- * não está mais no caminho de voz, a eficácia do AEC pode variar
- * conforme o aparelho; se aparecer eco no Discord, é esse o motivo
- * a investigar primeiro. E, se houver uma ligação telefônica de
- * verdade, a mídia pode ser atenuada pelo sistema.
+ * Parte 9 — volume baixo corrigido (e revertido na correção da
+ * Parte 9): a reprodução usava USAGE_VOICE_COMMUNICATION e o
+ * Android roteava o áudio para o alto-falante do ouvido, no volume
+ * de ligação. A Parte 9 trocou para USAGE_MEDIA + CONTENT_TYPE_MUSIC
+ * (alto-falante, volume de mídia) — o volume ficou bom, mas o teste
+ * no s-mint mostrou um apito infinito: fora do caminho de voz, o
+ * AEC do hardware não tem a reprodução como referência, e o
+ * microfone capta o alto-falante, que volta para o PC, que manda de
+ * volta para o celular — realimentação. A correção volta a
+ * reprodução para USAGE_VOICE_COMMUNICATION (com o microfone, o
+ * AEC cancela o eco) e força o viva-voz pelo AudioManager
+ * (setCommunicationDevice para o alto-falante embutido quando não
+ * há fone conectado), então o som sai no alto-falante, não mais no
+ * ouvido. O volume agora é o do canal de voz, controlado pelas
+ * teclas de volume durante a reprodução. Numa ligação telefônica de
+ * verdade, o sistema pode atenuar o app.
+ *
+ * Roteamento de saída (correção da Parte 9): ao iniciar o serviço,
+ * o AudioManager escolhe o dispositivo de comunicação explicitamente
+ * — fone com fio com microfone, fone USB ou Bluetooth, e só então o
+ * alto-falante embutido — em vez de deixar o Android manter a rota
+ * do uso anterior (no teste, a saída ficou presa no fone antigo e o
+ * Eduardo teve que trocar manualmente). Um AudioDeviceCallback
+ * re-roteia quando um dispositivo é conectado ou desconectado. Ao
+ * parar, o modo volta a MODE_NORMAL e o dispositivo é liberado.
  *
  * O foreground service (tipos microphone + mediaPlayback) e o
  * WakeLock parcial (Parte 9) mantêm captura e reprodução com a
@@ -66,6 +84,13 @@ class MicService : Service() {
     // WakeLock parcial (Parte 9): mantém a CPU acordada com a tela
     // apagada para captura/reprodução não cortarem no Doze.
     private var wakeLock: PowerManager.WakeLock? = null
+    // Roteamento de saída (correção da Parte 9): AudioManager em
+    // modo comunicação + dispositivo explícito (ver routeAudioOutput).
+    private var audioManager: AudioManager? = null
+    private var deviceCallback: AudioDeviceCallback? = null
+    // Quadros descartados porque o AudioTrack estava cheio (escrita
+    // não-bloqueante; adaptação de taxa — ver playbackLoop).
+    @Volatile private var playbackDroppedFrames: Long = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -87,6 +112,10 @@ class MicService : Service() {
             setReferenceCounted(false)
             acquire()
         }
+        // Roteamento explícito ANTES de criar o AudioTrack: o
+        // dispositivo de saída tem que estar certo desde o primeiro
+        // quadro, e não preso na rota do uso anterior.
+        setupAudioRouting()
         captureThread = Thread({ captureLoop(host, port) }, "v2s-mic-capture").also { it.start() }
         // Parte 8: reprodução do áudio do PC (escuta na porta 4051, a
         // audio_out_port do PC; heartbeats voltam para a porta do PC).
@@ -102,15 +131,120 @@ class MicService : Service() {
         playbackThread?.join(1000)
         captureThread = null
         playbackThread = null
+        teardownAudioRouting()
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         wakeLock = null
         super.onDestroy()
     }
 
     /**
+     * Roteamento de saída (correção da Parte 9).
+     *
+     * O modo de comunicação é necessário para o
+     * setCommunicationDevice funcionar e para o AEC do hardware
+     * cancelar o eco do alto-falante no microfone. Sem ele, o
+     * Android mantinha a rota do uso anterior (fone antigo).
+     */
+    private fun setupAudioRouting() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        audioManager = am
+        am.mode = AudioManager.MODE_IN_COMMUNICATION
+        routeAudioOutput()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val cb = object : AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                    Log.i(TAG, "Dispositivo de áudio conectado; re-roteando a saída")
+                    routeAudioOutput()
+                }
+
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                    Log.i(TAG, "Dispositivo de áudio desconectado; re-roteando a saída")
+                    routeAudioOutput()
+                }
+            }
+            deviceCallback = cb
+            am.registerAudioDeviceCallback(cb, Handler(Looper.getMainLooper()))
+        }
+    }
+
+    private fun teardownAudioRouting() {
+        val am = audioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                deviceCallback?.let { am.unregisterAudioDeviceCallback(it) }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = false
+            }
+            am.mode = AudioManager.MODE_NORMAL
+        }
+        deviceCallback = null
+        audioManager = null
+    }
+
+    /**
+     * Escolhe o dispositivo de saída, nesta ordem: fone com fio com
+     * microfone, fone USB, Bluetooth (SCO) e, por último, o
+     * alto-falante embutido (viva-voz). Com fone, o microfone do
+     * fone capta e o eco acústico é mínimo; no alto-falante, o AEC
+     * do caminho de voz cancela o som que volta ao microfone.
+     * Fone sem microfone não aparece como dispositivo de comunicação:
+     * nesse caso a saída vai para o alto-falante e o microfone do
+     * celular continua captando.
+     */
+    private fun routeAudioOutput() {
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val devices = am.availableCommunicationDevices
+            val preferred = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
+                ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
+                ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            if (preferred != null) {
+                val ok = am.setCommunicationDevice(preferred)
+                Log.i(TAG, "Saída de áudio: ${deviceName(preferred)} (setCommunicationDevice=$ok)")
+            } else {
+                Log.w(TAG, "Nenhum dispositivo de comunicação disponível; mantendo a rota atual")
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = true
+            Log.i(TAG, "Saída de áudio: alto-falante (setSpeakerphoneOn, API < 31)")
+        }
+    }
+
+    private fun deviceName(device: AudioDeviceInfo): String {
+        val type = when (device.type) {
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "fone com fio"
+            AudioDeviceInfo.TYPE_USB_HEADSET -> "fone USB"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth"
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "alto-falante"
+            else -> "tipo ${device.type}"
+        }
+        return "$type (${device.productName})"
+    }
+
+    /**
      * Reprodução do áudio do PC (Parte 8): recebe os quadros UDP
      * estéreo com o UdpAudioReceiver (jitter buffer + PLC) e escreve
      * no AudioTrack em modo de baixa latência.
+     *
+     * Correção da Parte 9 — escrita NÃO-bloqueante: antes, o
+     * `track.write` bloqueante travava a thread de recepção enquanto
+     * o buffer do AudioTrack estava cheio. Como o relógio de captura
+     * do PC é um pouco mais rápido que o relógio de reprodução do
+     * celular, a thread ficava cada vez mais atrás dos pacotes no
+     * socket — e o eco do heartbeat, que só sai quando a thread lê
+     * o pacote, atrasava junto (o RTT medido no PC subiu de 3 ms
+     * para 765 ms em ~3 min, medindo a fila, não a rede). Com a
+     * escrita não-bloqueante a thread nunca trava: o quadro que não
+     * cabe é descartado (adaptação de taxa — o relógio de reprodução
+     * manda, como em VoIP) e o eco do heartbeat sai na hora. O
+     * jitter buffer (teto de 12 quadros) e o PLC continuam cobrindo
+     * a diferença de relógio; a perda é ~0,1-0,4% dos quadros.
      */
     private fun playbackLoop(host: String, pcPort: Int) {
         val minBuf = AudioTrack.getMinBufferSize(
@@ -125,10 +259,17 @@ class MicService : Service() {
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    // Parte 9: USAGE_MEDIA (antes VOICE_COMMUNICATION,
-                    // que roteava para o ouvido no volume de ligação).
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    // Correção da Parte 9: volta para
+                    // USAGE_VOICE_COMMUNICATION (antes USAGE_MEDIA).
+                    // No modo mídia o AEC do hardware não tinha a
+                    // reprodução como referência e o microfone
+                    // realimentava o alto-falante (apito infinito).
+                    // No caminho de voz o AEC cancela o eco; o
+                    // roteamento para o viva-voz é feito pelo
+                    // AudioManager (ver routeAudioOutput), então o
+                    // som sai no alto-falante, não no ouvido.
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
             .setAudioFormat(
@@ -148,15 +289,29 @@ class MicService : Service() {
             return
         }
         val receiver = UdpAudioReceiver(4051, host, pcPort) { frame ->
-            val written = track.write(frame, 0, frame.size)
-            if (written < 0) Log.w(TAG, "AudioTrack.write retornou $written")
+            // Escrita não-bloqueante (correção da Parte 9): nunca
+            // trava a thread de recepção; o que não coube é
+            // descartado em vez de enfileirar.
+            val written = track.write(frame, 0, frame.size, AudioTrack.WRITE_NON_BLOCKING)
+            if (written < 0) {
+                Log.w(TAG, "AudioTrack.write retornou $written")
+                playbackDroppedFrames++
+            } else if (written < frame.size) {
+                playbackDroppedFrames++
+            }
         }.also { audioReceiver = it }
         try {
             track.play()
             receiver.start()
             Log.i(TAG, "Reprodução iniciada (escutando :4051, PC em $host:$pcPort)")
+            var lastLog = System.currentTimeMillis()
             while (running) {
                 Thread.sleep(200)
+                val now = System.currentTimeMillis()
+                if (now - lastLog >= 5000) {
+                    Log.i(TAG, "reprodução: rx=${receiver.received} plc=${receiver.plcFrames} descartados_atraso=${receiver.lateDrops} descartados_track=$playbackDroppedFrames")
+                    lastLog = now
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Erro na reprodução: ${e.message}", e)

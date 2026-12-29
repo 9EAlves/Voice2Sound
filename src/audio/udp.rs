@@ -905,4 +905,33 @@ mod tests {
         assert!(est.last_rtt_ms().is_none());
         assert!(est.avg_rtt_ms().is_none());
     }
+
+    /// Correção da Parte 9: o jitter buffer é a fila de adaptação de
+    /// taxa do receptor — se o emissor for mais rápido que a
+    /// reprodução, os quadros mais antigos são descartados em vez de
+    /// enfileirar sem limite (fila que crescia sem parar era o que
+    /// fazia o RTT medido subir de 3 ms para 765 ms no s-mint).
+    #[test]
+    fn jitter_buffer_stays_bounded_when_sender_is_faster() {
+        let mut jb = JitterBuffer::new(2);
+        let frame = vec![1000i16; FRAME_SAMPLES * 2];
+        for s in 0..200u16 {
+            jb.push(s, &frame);
+        }
+        assert!(
+            jb.buffered_frames() <= JITTER_MAX_FRAMES * 2,
+            "buffer estourou: {} quadros",
+            jb.buffered_frames()
+        );
+        assert!(jb.target_frames() >= JITTER_MIN_FRAMES);
+        assert!(jb.target_frames() <= JITTER_MAX_FRAMES);
+        // Os quadros mais antigos foram descartados: o primeiro
+        // disponível é bem mais recente que o 0.
+        let first = jb.pop_frame().expect("quadro");
+        assert!(
+            first.seq > 100,
+            "esperava descarte dos quadros antigos, primeiro seq={}",
+            first.seq
+        );
+    }
 }

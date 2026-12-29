@@ -22,6 +22,12 @@ import java.util.TreeMap
  * por seq, descarta atrasados/duplicados, e em perda gera PLC
  * repetindo o último quadro com fade 0.85. Envia heartbeat de 1 s
  * para o PC, para a sessão do lado PC ficar Alive.
+ *
+ * Correção da Parte 9: o `onFrame` NÃO pode bloquear (o
+ * MicService escreve no AudioTrack em modo não-bloqueante). Antes,
+ * a escrita bloqueante travava esta thread de recepção e o eco do
+ * heartbeat atrasava junto com a fila — o RTT medido no PC subiu
+ * de 3 ms para 765 ms em ~3 min, medindo a fila, não a rede.
  */
 class UdpAudioReceiver(
     private val listenPort: Int,

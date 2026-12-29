@@ -2,7 +2,7 @@
 
 Alvo de teste: **Samsung Galaxy M23 5G (SM-M236B/DS), Android 14, One UI 6.1**.
 PC: Linux Mint 22.3, PipeWire 1.0.5, dispositivos virtuais da Parte 1 já criados.
-App versão **0.9.0** (a tela principal mostra "Versão 0.9.0").
+App versão **0.9.1** (a tela principal mostra "Versão 0.9.1").
 
 ## O que a Parte 9 faz
 
@@ -15,16 +15,21 @@ App versão **0.9.0** (a tela principal mostra "Versão 0.9.0").
   e o `DriftReader` da Parte 4 (ativo na saída do microfone). Os
   modos `--android-mic` e `--pc-audio` continuam existindo, sem
   mudança de comportamento.
-- **Volume baixo corrigido.** A reprodução no celular usava
-  `USAGE_VOICE_COMMUNICATION` e o Android roteava o áudio para o
-  alto-falante do ouvido, no volume de ligação. Agora usa
-  `USAGE_MEDIA` + `CONTENT_TYPE_MUSIC`: sai no alto-falante do
-  celular, no volume de mídia. O microfone continua
-  `VOICE_COMMUNICATION` (AEC do hardware). Troca conhecida: como a
-  reprodução não está mais no caminho de voz, a eficácia do AEC
-  pode variar conforme o aparelho — se aparecer eco no Discord, é
-  esse o motivo a investigar primeiro. Numa ligação telefônica de
-  verdade, a mídia pode ser atenuada pelo sistema.
+- **Volume baixo corrigido — e o apito (correção pós-teste).** A
+  reprodução no celular usava `USAGE_VOICE_COMMUNICATION` e o
+  Android roteava o áudio para o alto-falante do ouvido, no volume
+  de ligação. A Parte 9 trocou para `USAGE_MEDIA` +
+  `CONTENT_TYPE_MUSIC`: o volume ficou bom, mas o teste no s-mint
+  mostrou um apito infinito — fora do caminho de voz, o AEC do
+  hardware não tem a reprodução como referência, e o microfone
+  capta o alto-falante, que volta para o PC, que manda de volta
+  para o celular (realimentação). A correção volta a reprodução
+  para `USAGE_VOICE_COMMUNICATION` + `CONTENT_TYPE_SPEECH` (o AEC
+  cancela o eco) e força o viva-voz pelo AudioManager
+  (`setCommunicationDevice` para o alto-falante embutido quando não
+  há fone conectado), então o som sai no alto-falante, não mais no
+  ouvido. O volume agora é o do canal de voz, controlado pelas
+  teclas de volume durante a reprodução.
 - **Reconexão automática de Wi-Fi.** A sessão UDP (heartbeat 1 s,
   caída após 3 s) nunca encerra o processo: em `Down` o loop
   continua enviando heartbeats para o último endereço conhecido.
@@ -52,13 +57,71 @@ App versão **0.9.0** (a tela principal mostra "Versão 0.9.0").
   latência de ida como RTT/2 (log `rtt=...ms (ida~...ms)`). A essa
   rede somam-se o jitter buffer (~30 ms) e os buffers CPAL — o
   critério é < 100 ms por direção no Wi-Fi. O CPU do processo é
-  medido via `/proc/self/stat` e logado (`cpu=...`).
+  medido via `/proc/self/stat` e logado (`cpu=...`). Correção
+  pós-teste: o RTT só correlaciona ecos vindos da porta de escuta
+  do celular (4051) — o microfone também manda heartbeats com seq
+  no mesmo espaço, e um heartbeat do microfone não pode virar
+  "eco". E o `underruns` do PC só conta fome real (no máximo 1 a
+  cada 5 ms de captura vazia): antes, o loop girava mais rápido que
+  a cadência de 5 ms e o contador crescia ~1 por quadro enviado.
+- **Roteamento de saída no celular (correção pós-teste).** Ao
+  iniciar o serviço, o app escolhe o dispositivo de comunicação
+  explicitamente (fone com fio com microfone, fone USB, Bluetooth
+  e, por último, o alto-falante embutido) e re-roteia quando um
+  dispositivo é conectado ou desconectado (`AudioDeviceCallback`).
+  Antes, a saída ficava presa no dispositivo do uso anterior e o
+  Eduardo teve que trocar manualmente. Ao parar, o modo volta a
+  `MODE_NORMAL` e o dispositivo é liberado.
 - **Correção pendente incluída.** O `UdpAudioReceiver.kt:136` que o
   Eduardo tinha corrigido localmente no s-mint com sed (o `and` bit
   a bit entre `Byte` não compila em Kotlin) nunca tinha sido
   commitado — o repositório não compilava o app. A linha agora está
   na forma corrigida no repositório. O `build.gradle` em Groovy já
   estava correto desde a Parte 8; nada mais estava pendente.
+
+## Correção pós-teste da Parte 9 (0.9.1): latência crescente, apito e rota presa
+
+Teste no s-mint + Galaxy M23, 2026-12-29, ~3 min de `--full-duplex`:
+
+1. **Latência crescendo sem parar (não passou).** O `rtt` começou
+   em 3–20 ms e subiu de forma constante até 765 ms (ida estimada
+   de 1,5 ms até 381 ms), contra o critério de < 100 ms por
+   direção. Causa: a thread de recepção do celular bloqueava em
+   `AudioTrack.write` (modo bloqueante) enquanto o buffer do
+   AudioTrack estava cheio. Como o relógio de captura do PC é um
+   pouco mais rápido que o relógio de reprodução do celular, a
+   thread ficava cada vez mais atrás dos pacotes no socket — e o
+   eco do heartbeat, que só sai quando a thread lê o pacote,
+   atrasava junto. O RTT media a fila acumulada, não a rede.
+   Correção: escrita **não-bloqueante** no AudioTrack
+   (`WRITE_NON_BLOCKING`) — o quadro que não cabe é descartado
+   (adaptação de taxa; o relógio de reprodução manda) e a thread
+   nunca trava, então o eco sai na hora. O jitter buffer (teto de
+   12 quadros) e o PLC continuam absorvendo a diferença de
+   relógio; a perda esperada é ~0,1–0,4% dos quadros. O log do
+   celular (`adb logcat`, tag `Voice2SoundMic`) mostra
+   `descartados_track` a cada 5 s. Junto: o PC só correlaciona o
+   eco vindo da porta 4051 (ver acima) e o `underruns` só conta
+   fome real.
+2. **Apito infinito ao conectar.** Com música ou sem música, um
+   apito contínuo: o microfone captava o alto-falante (modo mídia,
+   alto) e o áudio voltava para o PC e de novo para o celular.
+   Causa: fora do caminho de voz, o AEC não tinha a reprodução
+   como referência. Correção: reprodução de volta para
+   `USAGE_VOICE_COMMUNICATION` + viva-voz forçado pelo
+   AudioManager (ver acima). Teste de referência: fone com fio e
+   alto-falante — o apito não pode existir em nenhum dos dois.
+3. **Saída presa no fone antigo.** Ao ligar o app, a saída não
+   trocou de canal e ficou no fone anterior. Causa: sem roteamento
+   explícito, o Android mantinha a rota do uso anterior. Correção:
+   `setCommunicationDevice` na largada do serviço + callback de
+   conexão/desconexão (ver acima). O log do celular mostra a saída
+   escolhida ("Saída de áudio: ...").
+
+O que conferir no reteste: `rtt` estável e baixo (ida < 100 ms)
+por 5 min, sem subir com o tempo; `underruns` perto de zero;
+nenhum apito com fone com fio nem no alto-falante; ao conectar e
+desconectar o fone com o app rodando, a saída troca sozinha.
 
 ## 1. Preparar o PC (s-mint)
 
@@ -107,23 +170,28 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 No celular (Galaxy M23 5G, Android 14):
-1. Abra o app **Voice2Sound Mic** e confira **"Versão 0.9.0"** na tela.
+1. Abra o app **Voice2Sound Mic** e confira **"Versão 0.9.1"** na tela.
 2. Digite o IP do PC e a porta `4052`.
 3. Toque em **Iniciar** e permita o microfone quando pedir.
 4. Toque música/vídeo no PC com a saída em Voice2Sound-Speaker:
-   o som deve sair no **alto-falante do celular, no volume de
-   mídia** (não mais baixinho, como ligação).
+   o som deve sair no **alto-falante do celular** (viva-voz, canal
+   de voz), sem apito, com ou sem música tocando.
 5. Fale no microfone do celular: o Discord/Meet no PC deve
    receber a voz como "Voice2Sound-Mic".
 
 ## 4. Testar (critérios da Parte 9)
 
 1. **As duas direções juntas, 5 min:** música audível no celular
-   e voz do celular no Discord, ao mesmo tempo, sem cortes.
+   e voz do celular no Discord, ao mesmo tempo, sem cortes e sem
+   apito — com fone com fio e no alto-falante.
 2. **Latência:** no log do PC, `ida~` < 100 ms nas duas direções
-   (o RTT mede a rede; o jitter buffer de ~30 ms já está dentro
-   do orçamento). Se `rtt` estiver alto, confira o Wi-Fi antes
-   de culpar o app.
+   e **estável** (não pode subir com o tempo: era esse o bug — o
+   `rtt` foi de 3 ms a 765 ms em 3 min). Se `rtt` estiver alto,
+   confira o Wi-Fi antes de culpar o app.
+3. **Roteamento:** com o app rodando, conecte e desconecte o fone
+   com fio: a saída tem que trocar sozinha (o log do celular mostra
+   a troca). Ao iniciar, a saída já tem que estar no dispositivo
+   certo, sem troca manual.
 3. **Reconexão:** com tudo rodando, desligue o Wi-Fi do celular
    por ~10 s e ligue de novo. O log deve mostrar
    `Sessão UDP: Alive -> Down` e depois `Down -> Alive` com
@@ -150,8 +218,8 @@ do PC, então o simulado válido é o `--pc-audio` + `--udp-test`
 da Parte 8. Nesta VM de build o UDP é bloqueado
 (`Operation not permitted`), então testes de rede só valem no
 s-mint; aqui foram rodados `cargo check --tests` (0 warnings) e
-`cargo test` (31 passando, 6 novos: `learn_remote` × 3,
-`RttEstimator` × 2, `cpu_usage_percent` × 1).
+`cargo test` (33 passando, 2 novos: `UnderrunCounter` e
+`jitter_buffer_stays_bounded_when_sender_is_faster`).
 
 ## Fora do escopo (próximas partes)
 

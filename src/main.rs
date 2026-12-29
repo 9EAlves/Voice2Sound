@@ -904,6 +904,41 @@ fn pop_full_stereo_frame(
     true
 }
 
+/// Contador de underruns por cadência (correção da Parte 9).
+///
+/// O loop de envio do full-duplex gira mais rápido que a cadência
+/// de 5 ms da captura (o `recv` retorna a cada pacote do microfone,
+/// ~200/s, e o loop roda mais vezes que isso). Contar "iteração sem
+/// quadro pronto" como underrun inflava o número: no teste do
+/// s-mint os underruns cresciam ~1 por quadro enviado, sem que
+/// houvesse fome real de áudio. Este contador só conta fome real:
+/// no máximo 1 underrun a cada 5 ms de captura vazia.
+#[derive(Default)]
+struct UnderrunCounter {
+    last_counted: Option<Instant>,
+}
+
+impl UnderrunCounter {
+    /// Chamado quando uma iteração não encontrou quadro para enviar.
+    /// Devolve `true` se isso conta como um underrun de verdade.
+    fn note_empty(&mut self, now: Instant) -> bool {
+        if self
+            .last_counted
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(5))
+        {
+            return false;
+        }
+        self.last_counted = Some(now);
+        true
+    }
+
+    /// Chamado quando um quadro foi enviado: zera a cadência, para a
+    /// próxima fome contar de novo a partir do zero.
+    fn note_sent(&mut self) {
+        self.last_counted = None;
+    }
+}
+
 /// Empacota um quadro estéreo de 5 ms (480 amostras f32) em 960 bytes
 /// PCM s16le, aplicando o volume e limitando a [-1, 1].
 fn pack_stereo_frame(frame: &[f32], volume: f32) -> Vec<u8> {
@@ -1441,6 +1476,9 @@ fn run_full_duplex(
     let mut pc_frames_sent: u64 = 0;
     let mut pc_frames_dropped: u64 = 0;
     let mut pc_underruns: u64 = 0;
+    // Correção da Parte 9: contar underrun por iteração vazia inflava
+    // o número (~1 por quadro enviado); só fome real conta (5 ms).
+    let mut pc_underrun_counter = UnderrunCounter::default();
     let mut hb_err_logged = false;
     let mut send_err_logged = false;
     let mut in_backoff = Backoff::default();
@@ -1582,14 +1620,24 @@ fn run_full_duplex(
                         }
                     }
                 } else if pkt.kind == PKT_HEARTBEAT {
-                    // Eco do heartbeat: mede o RTT da rede.
-                    if let Some(d) = rtt.note_received(pkt.seq, Instant::now()) {
-                        debug!(
-                            "Eco de heartbeat seq={}: RTT {:.1} ms (ida ~{:.1} ms)",
-                            pkt.seq,
-                            d.as_secs_f64() * 1000.0,
-                            d.as_secs_f64() * 500.0
-                        );
+                    // Eco de heartbeat: mede o RTT da rede. Só
+                    // correlaciona ecos vindos da porta de escuta do
+                    // celular (4051), de onde o receiver devolve o eco.
+                    // O microfone também manda heartbeats periódicos, e
+                    // o contador de seq do celular é compartilhado entre
+                    // áudio e heartbeat — um heartbeat do microfone
+                    // (porta efêmera) tem seq no mesmo espaço dos
+                    // heartbeats do PC e não pode virar "eco" (no teste
+                    // do s-mint isso contaminava a medição de RTT).
+                    if from.port() == phone_listen_port {
+                        if let Some(d) = rtt.note_received(pkt.seq, Instant::now()) {
+                            debug!(
+                                "Eco de heartbeat seq={}: RTT {:.1} ms (ida ~{:.1} ms)",
+                                pkt.seq,
+                                d.as_secs_f64() * 1000.0,
+                                d.as_secs_f64() * 500.0
+                            );
+                        }
                     }
                 }
             }
@@ -1714,8 +1762,14 @@ fn run_full_duplex(
                 }
             }
             if sent_now == 0 && saw_empty {
-                pc_underruns += 1;
-                thread::sleep(Duration::from_millis(1));
+                // Só conta fome real (ver UnderrunCounter): o loop
+                // gira mais rápido que a cadência de 5 ms da captura.
+                if pc_underrun_counter.note_empty(now) {
+                    pc_underruns += 1;
+                }
+                thread::sleep(Duration::from_millis(2));
+            } else if sent_now > 0 {
+                pc_underrun_counter.note_sent();
             }
         }
 
@@ -2085,5 +2139,23 @@ mod tests {
         assert!(pop_full_stereo_frame(&mut cons, &mut out));
         assert_eq!(cons.occupied_len(), 0);
         assert!(out.iter().all(|&v| v == 0.5));
+    }
+
+    /// Correção da Parte 9: o loop de envio gira mais rápido que a
+    /// cadência de 5 ms da captura, então "iteração sem quadro" não
+    /// é underrun — só fome real conta, no máximo 1 a cada 5 ms.
+    #[test]
+    fn underrun_counter_counts_real_starvation_only() {
+        let mut c = UnderrunCounter::default();
+        let t0 = Instant::now();
+        assert!(c.note_empty(t0));
+        // Mesma iteração / logo depois: não conta de novo.
+        assert!(!c.note_empty(t0));
+        assert!(!c.note_empty(t0 + Duration::from_millis(4)));
+        // 5 ms depois, ainda vazio: conta mais um.
+        assert!(c.note_empty(t0 + Duration::from_millis(5)));
+        // Quadro enviado zera a cadência: a próxima fome conta.
+        c.note_sent();
+        assert!(c.note_empty(t0 + Duration::from_millis(6)));
     }
 }
