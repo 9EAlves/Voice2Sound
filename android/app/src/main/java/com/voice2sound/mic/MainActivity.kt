@@ -76,9 +76,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Diagnóstico ao vivo do microfone (Parte 9, fix 8): RMS,
-     * rota, trava e modo, 1x por segundo — dá para ver na tela se
-     * o microfone está captando, sem logcat. RMS ~0 falando = a
-     * captura está morta; RMS alto sem falar = vazamento. */
+     * rota e modo, 1x por segundo — dá para ver na tela se o
+     * microfone está captando, sem logcat. RMS ~0 falando = a
+     * captura está morta; RMS alto sem falar = vazamento. O campo
+     * "travado" mostra sempre "não" desde o fix 9 (a trava do
+     * microfone foi removida). */
     private val micDiagReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             intent ?: return

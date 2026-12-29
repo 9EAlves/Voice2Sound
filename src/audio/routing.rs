@@ -35,6 +35,15 @@
 //! ficou no lugar certo, e avisa alto no log quando não encontra
 //! nenhum stream nosso ou quando o movimento não pega.
 //!
+//! Fix 9: na largada, o `ensure` rodava uma vez só — mas o stream
+//! do CPAL pode demorar a aparecer no PipeWire (registro
+//! assíncrono), então a primeira chamada podia não achar nada e o
+//! primeiro quadro de áudio ia para o sink/fonte padrão antes do
+//! ciclo de 2 s mover o stream. O `ensure_before_first_frame`
+//! espera (até 2 s) o stream aparecer e ser movido, antes do
+//! primeiro quadro; se o tempo esgotar, avisa no log e o app
+//! segue — o ciclo de 2 s continua tentando.
+//!
 //! Se o `pactl` não existir ou os dispositivos virtuais não
 //! estiverem criados, o roteamento falha com aviso e o app continua
 //! rodando como antes — o usuário ainda pode acertar a rota à mão
@@ -133,8 +142,9 @@ impl Router {
     /// largada e a cada ciclo de relatório, para cobrir streams
     /// recriados após falha). `route_output` move a reprodução do
     /// microfone para o mic-sink; `route_input` move a captura
-    /// para o monitor do speaker.
-    pub fn ensure(&mut self, route_output: bool, route_input: bool) {
+    /// para o monitor do speaker. Devolve o relatório da última
+    /// tentativa (ver `RoutingReport::verified`).
+    pub fn ensure(&mut self, route_output: bool, route_input: bool) -> RoutingReport {
         let report = ensure_routing(route_output, route_input);
         if let Some(err) = &report.error {
             if self.last_error.as_deref() != Some(err.as_str()) {
@@ -150,7 +160,7 @@ impl Router {
                 self.last_error = Some(err.clone());
                 self.announced_ok = false;
             }
-            return;
+            return report;
         }
         self.last_error = None;
         if report.sink_inputs_moved > 0 || report.source_outputs_moved > 0 {
@@ -187,7 +197,7 @@ impl Router {
                 self.last_no_streams = Some(summary);
                 self.announced_ok = false;
             }
-            return;
+            return report;
         }
         self.last_no_streams = None;
         if report.our_streams > 0 && !self.announced_ok {
@@ -198,6 +208,40 @@ impl Router {
                 report.details.join(" | ")
             );
             self.announced_ok = true;
+        }
+        report
+    }
+
+    /// Espera o stream deste processo aparecer no PipeWire e ser
+    /// movido para o lugar certo, ANTES do primeiro quadro de
+    /// áudio (fix 9). Na largada, o stream do CPAL pode demorar a
+    /// aparecer (registro assíncrono no PipeWire): uma única
+    /// chamada a `ensure` podia não achar nada e o primeiro quadro
+    /// ia para o sink/fonte padrão, voltando no áudio do celular.
+    /// Repete `ensure` a cada 100 ms até o roteamento ser
+    /// verificado (`verified`) ou até `timeout` esgotar; se
+    /// esgotar, avisa no log e devolve o último relatório — o app
+    /// segue e o ciclo de 2 s continua tentando. Chamado só na
+    /// largada, antes do loop principal.
+    pub fn ensure_before_first_frame(
+        &mut self,
+        route_output: bool,
+        route_input: bool,
+        timeout: std::time::Duration,
+    ) -> RoutingReport {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let report = self.ensure(route_output, route_input);
+            if report.verified {
+                return report;
+            }
+            if std::time::Instant::now() >= deadline {
+                warn!(
+                    "Roteamento não confirmado antes do primeiro quadro (streams ainda não apareceram ou não ficaram no lugar certo) — o áudio pode começar no sink/fonte padrão; o ciclo de 2 s continua tentando."
+                );
+                return report;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
 }
@@ -937,5 +981,23 @@ mod tests {
         let text2 = "Sink Input #25\n\tClient: 46\n\tSink: 162\n\tProperties:\n\t\tapplication.name = \"Playback\"\n";
         let streams2 = parse_streams(text2);
         assert!(!is_ours(&streams2[0], 4242, &clients));
+    }
+
+    #[test]
+    fn ensure_before_first_frame_returns_when_unverifiable() {
+        // Fix 9: sem PipeWire/pactl por aqui (nesta VM), o
+        // roteamento não pode ser verificado — o método tem que
+        // devolver sem travar e sem pânico, e rápido com tempo
+        // zero (uma tentativa só), para a largada seguir e o
+        // ciclo de 2 s continuar tentando.
+        let start = std::time::Instant::now();
+        let mut router = Router::new();
+        let report =
+            router.ensure_before_first_frame(true, true, std::time::Duration::from_millis(0));
+        assert!(!report.verified, "sem PipeWire não há o que verificar");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "não pode ficar preso esperando"
+        );
     }
 }

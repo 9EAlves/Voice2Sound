@@ -710,8 +710,10 @@ fn run_android_mic(
 
     // Correção da Parte 9, fix 5: garante que a saída deste
     // processo vá para o voice2sound-mic-sink (ver routing.rs).
+    // Fix 9: espera o stream aparecer e ser movido antes do
+    // primeiro quadro de áudio.
     let mut router = audio::routing::Router::new();
-    router.ensure(true, false);
+    router.ensure_before_first_frame(true, false, Duration::from_millis(2000));
 
     let mut jb: Option<JitterBuffer> = None;
     let mut jb_channels: u16 = 1;
@@ -1093,8 +1095,10 @@ fn run_pc_audio(
 
     // Correção da Parte 9, fix 5: garante que a captura deste
     // processo venha do voice2sound-speaker.monitor (ver routing.rs).
+    // Fix 9: espera o stream aparecer e ser movido antes do
+    // primeiro quadro de áudio.
     let mut router = audio::routing::Router::new();
-    router.ensure(false, true);
+    router.ensure_before_first_frame(false, true, Duration::from_millis(2000));
 
     let mut last_state = SessionState::Waiting;
     let start = Instant::now();
@@ -1516,9 +1520,10 @@ fn run_full_duplex(
     // sink/fonte padrão (se o padrão for o speaker, a voz volta no
     // áudio do celular). O Router move só os streams deste processo
     // e é chamado de novo a cada relatório, para cobrir streams
-    // recriados após falha.
+    // recriados após falha. Fix 9: espera os streams aparecerem e
+    // serem movidos antes do primeiro quadro de áudio.
     let mut router = audio::routing::Router::new();
-    router.ensure(true, true);
+    router.ensure_before_first_frame(true, true, Duration::from_millis(2000));
     if monitor_mic {
         info!("Monitoramento do microfone ATIVO (--monitor-mic): sua voz será misturada no áudio enviado ao celular, para testar a qualidade dela.");
     } else {

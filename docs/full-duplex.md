@@ -2,7 +2,7 @@
 
 Alvo de teste: **Samsung Galaxy M23 5G (SM-M236B/DS), Android 14, One UI 6.1**.
 PC: Linux Mint 22.3, PipeWire 1.0.5, dispositivos virtuais da Parte 1 já criados.
-App versão **0.9.7** (a tela principal mostra "Versão 0.9.7").
+App versão **0.9.8** (a tela principal mostra "Versão 0.9.8").
 
 ## O que a Parte 9 faz
 
@@ -459,6 +459,49 @@ tem que subir quando você fala e ficar perto de zero em
 silêncio; grave o `voice2sound-mic` com a música pausada — tem
 que sair a voz; com música tocando, a voz tem que chegar sem a
 música dominar, e a música não pode chiar nem travar.
+
+## Correção pós-teste da Parte 9 (0.9.8): trava do microfone e microfone forçado removidos
+
+Teste no s-mint + Galaxy M23, 2026-12-29, com a 0.9.7: o
+problema se manteve — o microfone não captava a voz em nenhum
+modo. A análise do que mudou da 0.9.4 (onde o microfone
+funcionava) para a 0.9.7 mostrou só três mudanças no caminho do
+microfone no celular (o botão de monitoramento, a trava do
+microfone e o microfone embutido forçado) e, no PC, o roteador
+que só passou a mover os streams no fix 6. A tela do app
+mostrava "Mic: ---" — nenhum diagnóstico chegava, ou seja, a
+captura não entregava nada.
+
+- **A trava do microfone foi removida por completo.** Ela mutava
+  a captura quando a rota caía no alto-falante e podia ficar
+  errada para sempre. Agora, se a reprodução estiver de fato no
+  alto-falante no modo "Bluetooth (música)", a tela só avisa
+  ("alto-falante (música: som no alto-falante)") — a captura
+  nunca é tocada, nada de enviar silêncio no lugar da voz.
+- **O microfone embutido forçado foi removido.** O
+  `setPreferredDevice` podia cair num dispositivo que não capta
+  (ou deixar a captura presa no microfone do fone). A captura
+  volta ao padrão do sistema em todos os modos.
+- **O diagnóstico ao vivo agora é enviado mesmo quando a leitura
+  não traz quadro.** Antes, se o `AudioRecord` não devolvesse
+  nada, a tela ficava em "Mic: ---" para sempre; agora mostra
+  RMS 0.0000 — dá para distinguir "captura viva mas em
+  silêncio" de "captura sem entregar nada".
+- **No PC, o stream de saída é movido antes do primeiro quadro
+  de áudio.** O `Router::ensure_before_first_frame` espera (até
+  2 s) o stream aparecer no PipeWire e ser movido para o
+  `voice2sound-mic-sink`; antes, uma única chamada na largada
+  podia não achar o stream e o primeiro quadro ia para o
+  sink padrão. Se o tempo esgotar, o app segue e o ciclo de 2 s
+  continua tentando.
+
+O que conferir no teste: aplique o patch, rebuild o APK e
+confirme "Versão 0.9.8" na tela; rode o full-duplex; com a
+música pausada, fale — o "Mic: RMS" tem que subir na tela e a
+voz tem que sair no `voice2sound-mic`; com música tocando, a
+voz tem que chegar sem a música dominar e sem chiado nem
+travamento; repita nos 4 modos (automático, fone, música e
+alto-falante).
 
 ## 1. Preparar o PC (s-mint)
 
